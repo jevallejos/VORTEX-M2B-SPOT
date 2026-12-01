@@ -238,15 +238,50 @@ fn gitignore_env_example_and_secret_hygiene() -> TestResult {
 }
 
 #[test]
-fn v111_release_metadata_and_regression_guards() -> TestResult {
+fn v112_release_metadata_and_regression_guards() -> TestResult {
     let root = repo_root();
 
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))?;
     assert!(
-        cargo_toml.contains("version = \"1.1.1\""),
-        "Cargo.toml must specify version = \"1.1.1\""
+        cargo_toml.contains("version = \"1.1.2\""),
+        "Cargo.toml must specify version = \"1.1.2\""
+    );
+    assert!(
+        cargo_toml.contains("rust-version = \"1.74\""),
+        "Cargo.toml must specify rust-version = \"1.74\""
     );
 
+    let mut current_section = "";
+    let mut deps: Vec<&str> = Vec::new();
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line;
+            assert!(
+                current_section == "[dependencies]" || !current_section.contains("dependencies"),
+                "Cargo.toml must not introduce unexpected dependency table {current_section}"
+            );
+            continue;
+        }
+        if current_section != "[dependencies]" {
+            continue;
+        }
+        if let Some((name, _)) = line.split_once('=') {
+            deps.push(name.trim());
+        }
+    }
+    deps.sort();
+    let expected_deps = ["hex", "hmac", "serde", "serde_json", "sha2", "ureq"];
+    assert_eq!(
+        deps.as_slice(),
+        expected_deps.as_slice(),
+        "Cargo.toml [dependencies] must contain only the exact 6 expected crates"
+    );
+
+    // Historical regression guards (fbfdb38, e20cabd, c290de0)
     let timer = fs::read_to_string(root.join("deploy").join("vortex-m2b-spot.timer"))?;
     assert!(
         timer.contains("OnCalendar=*-*-* *:00:15 UTC"),
@@ -288,6 +323,113 @@ fn v111_release_metadata_and_regression_guards() -> TestResult {
         strategy_rs.contains("target_w < LIQUIDATE_TARGET_THRESH && current_w > 0.0"),
         "strategy.rs must liquidate any positive weight when target_w < LIQUIDATE_TARGET_THRESH"
     );
+
+    // v1.1.2 regression guards
+    let binary_integrity_path = root
+        .join("src")
+        .join("infrastructure")
+        .join("binary_integrity.rs");
+    assert!(
+        binary_integrity_path.is_file(),
+        "src/infrastructure/binary_integrity.rs must exist"
+    );
+    let binary_integrity_rs = fs::read_to_string(&binary_integrity_path)?;
+    let forbidden_integrity_crates = [
+        "sha2",
+        "hex",
+        "hmac",
+        "ureq",
+        "serde",
+        "serde_json",
+        "tokio",
+    ];
+    for (line_no, line) in binary_integrity_rs.lines().enumerate() {
+        let tokens: Vec<&str> = line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .collect();
+        for krate in &forbidden_integrity_crates {
+            assert!(
+                !tokens.contains(krate),
+                "external crate reference '{krate}' found in {}:{}",
+                binary_integrity_path.display(),
+                line_no + 1
+            );
+        }
+    }
+
+    let main_rs = fs::read_to_string(root.join("src").join("main.rs"))?;
+    for required in [
+        "Binary Version   :",
+        "Binary SHA256    :",
+        "Strategy Params  :",
+    ] {
+        assert!(
+            main_rs.contains(required),
+            "src/main.rs must include '{required}' telemetry line"
+        );
+    }
+
+    let reconcile_rs =
+        fs::read_to_string(root.join("src").join("application").join("reconcile.rs"))?;
+    assert!(
+        reconcile_rs.contains("pub dust_notices: Vec<BaseDiscrepancy>"),
+        "reconcile.rs must expose pub dust_notices: Vec<BaseDiscrepancy>"
+    );
+    assert!(
+        reconcile_rs.contains("min_order_amt"),
+        "reconcile.rs must gate positive excess discrepancies against min_order_amt"
+    );
+
+    let state_store_rs = fs::read_to_string(
+        root.join("src")
+            .join("infrastructure")
+            .join("state_store.rs"),
+    )?;
+    let state_store_prod = state_store_rs
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&state_store_rs);
+    assert!(
+        !state_store_prod.contains(".exists()"),
+        "state_store.rs must not use fail-open .exists() on DRAIN_LOCK_FILE / HALT_LOCK_FILE"
+    );
+    assert!(
+        state_store_prod.contains("fn has_drain_lock")
+            && state_store_prod.contains("fn has_halt_lock")
+            && state_store_prod.contains("DRAIN_LOCK_FILE")
+            && state_store_prod.contains("HALT_LOCK_FILE")
+            && state_store_prod.matches("try_exists()").count() >= 2,
+        "state_store.rs must use try_exists() for DRAIN_LOCK_FILE and HALT_LOCK_FILE checks"
+    );
+
+    let indicators_rs = fs::read_to_string(root.join("src").join("domain").join("indicators.rs"))?;
+    for required in [
+        "pub const B2_01_N_EFF: usize = 84;",
+        "pub const A0_4H_N_EFF: usize = 21;",
+        "pub const SIGMA_BAR_FLOOR: f64 = 1e-4;",
+        "pub const B2_01_LOOKBACKS: [(usize, f64); 3] = [(72, 0.25), (168, 0.35), (504, 0.40)];",
+        "pub const A0_4H_LOOKBACKS: [(usize, f64); 3] = [(18, 0.25), (42, 0.35), (126, 0.40)];",
+    ] {
+        assert!(
+            indicators_rs.contains(required),
+            "src/domain/indicators.rs must preserve frozen constant '{required}'"
+        );
+    }
+
+    for required in [
+        "pub const SIGMA_TARGET: f64 = 0.50;",
+        "pub const VOL_FLOOR_ANN: f64 = 0.15;",
+        "pub const W_MAX: f64 = 0.40;",
+        "pub const L_MAX: f64 = 1.00;",
+        "pub const DEADBAND: f64 = 0.08;",
+        "pub const BUY_SLIP_RESERVE_BPS: i128 = 30;",
+    ] {
+        assert!(
+            strategy_rs.contains(required),
+            "src/domain/strategy.rs must preserve frozen constant '{required}'"
+        );
+    }
 
     Ok(())
 }

@@ -105,29 +105,37 @@ fn build_wallet_snapshot_from_result(
     let mut coin_locked_1e8 = vec![Qty1e8::ZERO; universe.len()];
 
     for c in account.coin {
+        let coin = c.coin.trim().to_ascii_uppercase();
+        let is_usdt = coin == "USDT";
+        let matched_idx = if is_usdt {
+            None
+        } else {
+            universe
+                .iter_with_ids()
+                .find(|(_, sym)| coin == sym.base_coin())
+                .map(|(id, _)| id.index())
+        };
+        if !is_usdt && matched_idx.is_none() {
+            continue;
+        }
+
         let total_raw = parse_opt_decimal_1e8(c.wallet_balance.as_deref())?;
         let locked_raw = parse_opt_decimal_1e8(c.locked.as_deref())?;
         let free_raw = total_raw.checked_sub(locked_raw).ok_or_else(|| {
-            InfraError::Parse(format!("wallet arithmetic underflow for coin {}", c.coin))
+            InfraError::Parse(format!("wallet arithmetic underflow for coin {coin}"))
         })?;
         if free_raw < 0 || locked_raw < 0 {
             return Err(InfraError::Parse(format!(
-                "negative wallet balance for coin {}: total={total_raw}, locked={locked_raw}",
-                c.coin
+                "negative wallet balance for coin {coin}: total={total_raw}, locked={locked_raw}"
             )));
         }
 
-        if c.coin == "USDT" {
+        if is_usdt {
             usdt_free_1e8 = Money1e8(free_raw);
             usdt_locked_1e8 = Money1e8(locked_raw);
-        } else {
-            for (id, sym) in universe.iter_with_ids() {
-                if c.coin == sym.base_coin() {
-                    let idx = id.index();
-                    coin_free_1e8[idx] = Qty1e8(free_raw);
-                    coin_locked_1e8[idx] = Qty1e8(locked_raw);
-                }
-            }
+        } else if let Some(idx) = matched_idx {
+            coin_free_1e8[idx] = Qty1e8(free_raw);
+            coin_locked_1e8[idx] = Qty1e8(locked_raw);
         }
     }
 
@@ -302,10 +310,11 @@ impl BybitSpotV5Client {
                 )
             }),
             Err(ureq::Error::Status(code, r)) => {
-                let msg = r.into_string().unwrap_or_default();
-                let retryable_or_uncertain = (500..=599).contains(&code);
+                let raw_body = r.into_string().unwrap_or_default();
+                let msg = sanitize_log_prefix(&raw_body, RESULT_PREFIX_MAX_CHARS);
+                let uncertain_network_or_5xx = code == 408 || (500..=599).contains(&code);
                 Err((
-                    retryable_or_uncertain,
+                    uncertain_network_or_5xx,
                     InfraError::Http(format!("POST {url} returned HTTP {code}: {msg}")),
                 ))
             }
@@ -352,6 +361,12 @@ impl BybitSpotV5Client {
         if exec_qty_raw <= 0 {
             return Ok(OrderLookupOutcome::TerminalEmpty(ord.order_status));
         }
+        if exec_quote_raw <= 0 {
+            return Err(InfraError::Parse(format!(
+                "missing positive cumExecValue for filled order {}",
+                ord.order_id
+            )));
+        }
 
         let side = match ord.side.as_str() {
             "Buy" => OrderSide::Buy,
@@ -364,9 +379,18 @@ impl BybitSpotV5Client {
         };
 
         let mut avg_price_raw = parse_opt_decimal_1e8(ord.avg_price.as_deref())?;
-        if avg_price_raw <= 0 && exec_qty_raw > 0 && exec_quote_raw > 0 {
-            avg_price_raw =
-                (exec_quote_raw.saturating_mul(crate::domain::types::SCALE_1E8)) / exec_qty_raw;
+        if avg_price_raw <= 0 {
+            avg_price_raw = crate::domain::types::mul_div_round(
+                exec_quote_raw,
+                crate::domain::types::SCALE_1E8,
+                exec_qty_raw,
+            )
+            .map_err(|e| {
+                InfraError::Parse(format!(
+                    "avgPrice fallback arithmetic failed for order {}: {e}",
+                    ord.order_id
+                ))
+            })?;
         }
         if avg_price_raw <= 0 {
             return Err(InfraError::Parse(format!(
@@ -380,6 +404,7 @@ impl BybitSpotV5Client {
             side,
             &ord.order_id,
             ord.cum_exec_fee.as_deref(),
+            ord.fee_currency.as_deref(),
         )?;
         let updated_ts = ord
             .updated_time
@@ -414,6 +439,7 @@ impl BybitSpotV5Client {
         side: OrderSide,
         order_id: &str,
         fallback_cum_fee: Option<&str>,
+        fallback_fee_currency: Option<&str>,
     ) -> Result<(i128, bool, i64), InfraError> {
         let query = format!(
             "category=spot&symbol={}&orderId={}",
@@ -423,34 +449,92 @@ impl BybitSpotV5Client {
         let env: BybitEnvelope<ExecutionListResult> =
             self.get_private_envelope("/v5/execution/list", &query)?;
 
-        if env.result.list.is_empty() {
-            let fee_raw = parse_opt_decimal_1e8(fallback_cum_fee)?;
-            return Ok((fee_raw, side == OrderSide::Buy, 0));
-        }
-
-        let mut total_fee: i128 = 0;
-        let mut detected_base_fee = side == OrderSide::Buy;
-        let mut latest_exec_ts: i64 = 0;
-        for exec_item in &env.result.list {
-            let fee_part = parse_opt_decimal_1e8(exec_item.exec_fee.as_deref())?;
-            total_fee = total_fee.checked_add(fee_part).ok_or_else(|| {
-                InfraError::Parse("arithmetic overflow summing execution fees".to_string())
-            })?;
-            if let Some(ccy) = exec_item.fee_currency.as_deref() {
-                if !ccy.is_empty() {
-                    detected_base_fee = ccy == symbol.base_coin();
-                }
-            }
-            if let Some(ts_s) = exec_item.exec_time.as_deref() {
-                if let Ok(ts) = ts_s.parse::<i64>() {
-                    if ts > latest_exec_ts {
-                        latest_exec_ts = ts;
-                    }
-                }
-            }
-        }
-        Ok((total_fee, detected_base_fee, latest_exec_ts))
+        resolve_execution_fee(
+            symbol,
+            side,
+            order_id,
+            &env.result.list,
+            fallback_cum_fee,
+            fallback_fee_currency,
+        )
     }
+}
+
+fn classify_fee_currency(ccy: &str, symbol: &AssetSymbol) -> Result<bool, InfraError> {
+    let norm = ccy.trim().to_ascii_uppercase();
+    if norm == symbol.base_coin() {
+        Ok(true)
+    } else if norm == "USDT" {
+        Ok(false)
+    } else {
+        Err(InfraError::Parse(format!(
+            "unsupported feeCurrency '{}' for symbol {} (expected {} or USDT)",
+            ccy,
+            symbol.as_str(),
+            symbol.base_coin()
+        )))
+    }
+}
+
+fn resolve_execution_fee(
+    symbol: &AssetSymbol,
+    side: OrderSide,
+    order_id: &str,
+    executions: &[ExecutionItem],
+    fallback_cum_fee: Option<&str>,
+    fallback_fee_currency: Option<&str>,
+) -> Result<(i128, bool, i64), InfraError> {
+    if executions.is_empty() {
+        let fee_raw = parse_opt_decimal_1e8(fallback_cum_fee)?;
+        if fee_raw < 0 {
+            return Err(InfraError::Parse(format!(
+                "negative fallback cumExecFee {fee_raw} for order {order_id}"
+            )));
+        }
+        let fee_in_base = match fallback_fee_currency {
+            Some(s) if !s.trim().is_empty() => classify_fee_currency(s, symbol)?,
+            _ => side == OrderSide::Buy,
+        };
+        return Ok((fee_raw, fee_in_base, 0));
+    }
+
+    let mut total_fee: i128 = 0;
+    let mut seen_fee_in_base: Option<bool> = None;
+    let mut latest_exec_ts: i64 = 0;
+    for exec_item in executions {
+        let fee_part = parse_opt_decimal_1e8(exec_item.exec_fee.as_deref())?;
+        if fee_part < 0 {
+            return Err(InfraError::Parse(format!(
+                "negative execFee {fee_part} for order {order_id}"
+            )));
+        }
+        total_fee = total_fee.checked_add(fee_part).ok_or_else(|| {
+            InfraError::Parse("arithmetic overflow summing execution fees".to_string())
+        })?;
+        if let Some(ccy) = exec_item.fee_currency.as_deref() {
+            if !ccy.trim().is_empty() {
+                let is_base = classify_fee_currency(ccy, symbol)?;
+                if let Some(prev) = seen_fee_in_base {
+                    if prev != is_base {
+                        return Err(InfraError::Parse(format!(
+                            "mixed fee currencies across executions for order {order_id}"
+                        )));
+                    }
+                } else {
+                    seen_fee_in_base = Some(is_base);
+                }
+            }
+        }
+        if let Some(ts_s) = exec_item.exec_time.as_deref() {
+            if let Ok(ts) = ts_s.parse::<i64>() {
+                if ts > latest_exec_ts {
+                    latest_exec_ts = ts;
+                }
+            }
+        }
+    }
+    let detected_base_fee = seen_fee_in_base.unwrap_or(side == OrderSide::Buy);
+    Ok((total_fee, detected_base_fee, latest_exec_ts))
 }
 
 enum OrderLookupOutcome {
@@ -527,9 +611,14 @@ impl MarketDataPort for BybitSpotV5Client {
             let tick_size = Price1e8::from_decimal_str(&item.price_filter.tick_size)
                 .map_err(|e| InfraError::Parse(format!("tickSize for {}: {e}", sym.as_str())))?;
 
-            if base_precision.raw() <= 0 || quote_precision.raw() <= 0 || tick_size.raw() <= 0 {
+            if base_precision.raw() <= 0
+                || quote_precision.raw() <= 0
+                || tick_size.raw() <= 0
+                || min_order_qty.raw() <= 0
+                || min_order_amt.raw() <= 0
+            {
                 return Err(InfraError::Parse(format!(
-                    "non-positive precision/tickSize for {}",
+                    "non-positive precision/tickSize/minOrderQty/minOrderAmt for {}",
                     sym.as_str()
                 )));
             }
@@ -689,9 +778,10 @@ impl SpotExecutionPort for BybitSpotV5Client {
 
         let (market_unit, qty_str) = match req.side {
             OrderSide::Buy => {
-                if req.quote_spend_1e8.raw() <= 0 {
+                if req.quote_spend_1e8.raw() < 1_000_000 {
                     return Err(InfraError::Config(
-                        "buy quote_spend_1e8 must be positive".to_string(),
+                        "buy quote_spend_1e8 must be at least 0.01 USDT (1_000_000 raw)"
+                            .to_string(),
                     ));
                 }
                 ("quoteCoin", req.quote_spend_1e8.format_fixed(2))
@@ -731,10 +821,10 @@ impl SpotExecutionPort for BybitSpotV5Client {
                     .order_id
                     .as_deref()
                     .map(|s| s.trim().is_empty())
-                    .unwrap_or(false)
+                    .unwrap_or(true)
                 {
                     return Err(InfraError::Parse(
-                        "empty orderId in /v5/order/create response".to_string(),
+                        "missing or empty orderId in /v5/order/create response".to_string(),
                     ));
                 }
             }
@@ -1125,6 +1215,8 @@ struct OrderItem {
     avg_price: Option<String>,
     #[serde(rename = "cumExecFee")]
     cum_exec_fee: Option<String>,
+    #[serde(default, rename = "feeCurrency")]
+    fee_currency: Option<String>,
     #[serde(rename = "updatedTime")]
     updated_time: Option<String>,
 }
@@ -1432,5 +1524,136 @@ mod tests {
         assert!(parse_err.is_err());
         assert_eq!(parse_attempts, 1);
         assert!(parse_sleeps.is_empty());
+    }
+
+    #[test]
+    fn parse_wallet_balance_ignores_unrelated_negative_coins_and_normalizes_case(
+    ) -> Result<(), InfraError> {
+        let universe =
+            Universe::default_universe().map_err(|e| InfraError::Config(e.to_string()))?;
+        let raw = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"accountType":"UNIFIED","coin":[{"coin":" usdt ","walletBalance":"500.00","locked":"50.00"},{"coin":"btc","walletBalance":"0.02","locked":"0"},{"coin":"DOGE","walletBalance":"-1000","locked":"0"},{"coin":"MNT","walletBalance":"not_a_number","locked":"0"}]}]},"time":1795618808000}"#;
+        let snap = parse_wallet_balance_for_universe(raw, &universe, 1_795_618_808_000)?;
+        assert_eq!(snap.usdt_free_1e8, Money1e8(45_000_000_000));
+        assert_eq!(snap.usdt_locked_1e8, Money1e8(5_000_000_000));
+        assert_eq!(snap.coin_free_1e8[0], Qty1e8(2_000_000));
+
+        let neg_universe_coin = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"accountType":"UNIFIED","coin":[{"coin":"BTC","walletBalance":"-0.01","locked":"0"}]}]},"time":1795618808000}"#;
+        assert!(matches!(
+            parse_wallet_balance_for_universe(neg_universe_coin, &universe, 1_795_618_808_000),
+            Err(InfraError::Parse(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn fee_currency_classification_and_resolution_fail_closed() -> Result<(), InfraError> {
+        let btc = AssetSymbol::new("BTCUSDT").map_err(|e| InfraError::Config(e.to_string()))?;
+        assert!(classify_fee_currency(" btc ", &btc)?);
+        assert!(!classify_fee_currency("USDT", &btc)?);
+        assert!(matches!(
+            classify_fee_currency("MNT", &btc),
+            Err(InfraError::Parse(_))
+        ));
+
+        let (fee, in_base, ts) = resolve_execution_fee(
+            &btc,
+            OrderSide::Buy,
+            "ord-1",
+            &[],
+            Some("0.25"),
+            Some("usdt"),
+        )?;
+        assert_eq!(fee, 25_000_000);
+        assert!(!in_base);
+        assert_eq!(ts, 0);
+
+        assert!(matches!(
+            resolve_execution_fee(
+                &btc,
+                OrderSide::Buy,
+                "ord-2",
+                &[],
+                Some("-0.01"),
+                Some("BTC")
+            ),
+            Err(InfraError::Parse(_))
+        ));
+        assert!(matches!(
+            resolve_execution_fee(
+                &btc,
+                OrderSide::Buy,
+                "ord-3",
+                &[],
+                Some("0.01"),
+                Some("MNT")
+            ),
+            Err(InfraError::Parse(_))
+        ));
+
+        let consistent = vec![
+            ExecutionItem {
+                exec_fee: Some("0.0001".to_string()),
+                fee_currency: Some("btc".to_string()),
+                exec_time: Some("1000".to_string()),
+            },
+            ExecutionItem {
+                exec_fee: Some("0.0002".to_string()),
+                fee_currency: Some("BTC".to_string()),
+                exec_time: Some("2000".to_string()),
+            },
+        ];
+        let (sum_fee, sum_in_base, latest_ts) =
+            resolve_execution_fee(&btc, OrderSide::Buy, "ord-4", &consistent, None, None)?;
+        assert_eq!(sum_fee, 30_000);
+        assert!(sum_in_base);
+        assert_eq!(latest_ts, 2000);
+
+        let mixed = vec![
+            ExecutionItem {
+                exec_fee: Some("0.0001".to_string()),
+                fee_currency: Some("BTC".to_string()),
+                exec_time: Some("1000".to_string()),
+            },
+            ExecutionItem {
+                exec_fee: Some("0.10".to_string()),
+                fee_currency: Some("USDT".to_string()),
+                exec_time: Some("2000".to_string()),
+            },
+        ];
+        assert!(matches!(
+            resolve_execution_fee(&btc, OrderSide::Buy, "ord-5", &mixed, None, None),
+            Err(InfraError::Parse(_))
+        ));
+
+        let negative_part = vec![ExecutionItem {
+            exec_fee: Some("-0.0001".to_string()),
+            fee_currency: Some("BTC".to_string()),
+            exec_time: Some("1000".to_string()),
+        }];
+        assert!(matches!(
+            resolve_execution_fee(&btc, OrderSide::Buy, "ord-6", &negative_part, None, None),
+            Err(InfraError::Parse(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn execute_spot_order_rejects_sub_cent_buy_before_network() -> Result<(), InfraError> {
+        let client = BybitSpotV5Client::new("http://127.0.0.1:1", "k", "s", 5000);
+        let btc = AssetSymbol::new("BTCUSDT").map_err(|e| InfraError::Config(e.to_string()))?;
+        let req = OrderRequest {
+            symbol: btc,
+            side: OrderSide::Buy,
+            quote_spend_1e8: Money1e8(999_999),
+            base_qty_1e8: Qty1e8::ZERO,
+            base_precision: Qty1e8(100),
+            order_link_id: "m2b_test_subcent".to_string(),
+            reference_price_1e8: Price1e8(10_000_000_000_000),
+        };
+        assert!(matches!(
+            client.execute_spot_order(&req),
+            Err(InfraError::Config(_))
+        ));
+        Ok(())
     }
 }

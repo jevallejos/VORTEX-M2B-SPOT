@@ -11,12 +11,11 @@ use crate::domain::strategy::{
 };
 use crate::domain::types::{
     make_order_link_id, mul_div_floor_nonneg, mul_div_round, AuditEntry, Candle, DomainEvent,
-    EnginePersistedState, ExecutionMode, InstrumentRules, Money1e8, OrderRequest, OrderSide,
-    PlannedOrder, PortfolioSnapshot, PositionState, Price1e8, Qty1e8, Rate1e10,
+    EnginePersistedState, ExecutionMode, FillReport, InstrumentRules, Money1e8, OrderRequest,
+    OrderSide, PlannedOrder, PortfolioSnapshot, PositionState, Price1e8, Qty1e8, Rate1e10,
     Shadow4hPersistedState, Universe, WalletSnapshot, ONE_HOUR_MS, SCALE_1E8, STATE_SCHEMA_VERSION,
 };
 
-const SCHEMA_VERSION: u32 = STATE_SCHEMA_VERSION;
 const KLINE_FETCH_LIMIT: usize = 700;
 const PAPER_FEE_BPS: i128 = 10;
 const PAPER_SLIPPAGE_BPS: i128 = 2;
@@ -96,7 +95,9 @@ impl<'a> RunHourlyCycleUseCase<'a> {
 
         let server_time_ms = self.market.fetch_server_time_ms()?;
         let local_time_ms = self.clock.now_ms();
-        let skew_ms = local_time_ms.saturating_sub(server_time_ms).abs();
+        let skew_ms = local_time_ms
+            .saturating_sub(server_time_ms)
+            .saturating_abs();
         if skew_ms > cfg.max_clock_skew_ms {
             return Err(InfraError::ClockSkew {
                 skew_ms,
@@ -168,6 +169,12 @@ impl<'a> RunHourlyCycleUseCase<'a> {
         let primary_opt = self.store.load_primary_state(universe)?;
         if let Some(ref prev_state) = primary_opt {
             prev_state.validate_against(universe)?;
+            if prev_state.mode != cfg.mode {
+                return Err(AppError::LiveSafetyLockDenied(format!(
+                    "persisted state mode '{}' does not match requested mode '{}'; archive or switch state directory before changing execution mode",
+                    prev_state.mode, cfg.mode
+                )));
+            }
             if closed_hour_ts_ms <= prev_state.last_processed_hour_ts_ms {
                 return Ok(CycleOutcome::AlreadyProcessed { closed_hour_ts_ms });
             }
@@ -198,6 +205,7 @@ impl<'a> RunHourlyCycleUseCase<'a> {
 
         let drain_mode = self.store.has_drain_lock()?;
         let mut halt_lock = self.store.has_halt_lock()?;
+        let was_halted = ledger.is_halted();
 
         if cfg.mode == ExecutionMode::LiveSpot {
             let wallet = match bootstrap_wallet {
@@ -214,6 +222,42 @@ impl<'a> RunHourlyCycleUseCase<'a> {
                 &prices,
                 had_recent_orders,
             )?;
+
+            if !report.base_discrepancies.is_empty() {
+                let mut parts = Vec::with_capacity(report.base_discrepancies.len());
+                for d in &report.base_discrepancies {
+                    parts.push(format!(
+                        "{}: ledger={} wallet={} diff={}",
+                        d.symbol, d.ledger_qty_1e8, d.wallet_qty_1e8, d.diff_1e8
+                    ));
+                }
+                let reason = format!("reconciliation base mismatch: {}", parts.join("; "));
+                self.store.write_halt_lock(&reason)?;
+                let eq = ledger.equity_1e8(&prices)?;
+                let drift = ledger.drift_mtm_1e8(&prices)?;
+                let _ = self.store.append_audit_entry(&AuditEntry {
+                    ts_ms: server_time_ms,
+                    engine: "B2_01".to_string(),
+                    event_type: "RECONCILIATION_MISMATCH".to_string(),
+                    mode: cfg.mode.as_str().to_string(),
+                    hour_ts_ms: closed_hour_ts_ms,
+                    symbol: "UNIVERSE".to_string(),
+                    side: String::new(),
+                    order_link_id: String::new(),
+                    qty_1e8: 0,
+                    quote_1e8: 0,
+                    price_1e8: 0,
+                    fee_1e8: 0,
+                    fee_in_base: false,
+                    equity_1e8: eq.raw(),
+                    drift_1e8: drift,
+                    detail: reason.clone(),
+                });
+                let _ = self.notifier.send_message(&format!(
+                    "[VORTEX-M2B-SPOT CRITICAL] HALT_LOCK engaged: {reason}"
+                ));
+                return Err(AppError::ReconciliationMismatch(reason));
+            }
 
             if report.external_cash_delta_1e8.raw() != 0 {
                 let delta = report.external_cash_delta_1e8.raw();
@@ -251,47 +295,68 @@ impl<'a> RunHourlyCycleUseCase<'a> {
                 ));
             }
 
-            if !report.base_discrepancies.is_empty() {
-                let mut parts = Vec::with_capacity(report.base_discrepancies.len());
-                for d in &report.base_discrepancies {
-                    parts.push(format!(
-                        "{}: ledger={} wallet={} diff={}",
-                        d.symbol, d.ledger_qty_1e8, d.wallet_qty_1e8, d.diff_1e8
-                    ));
-                }
-                let reason = format!("reconciliation base mismatch: {}", parts.join("; "));
-                self.store.write_halt_lock(&reason)?;
+            if !report.dust_notices.is_empty() {
                 let eq = ledger.equity_1e8(&prices)?;
                 let drift = ledger.drift_mtm_1e8(&prices)?;
-                let _ = self.store.append_audit_entry(&AuditEntry {
-                    ts_ms: server_time_ms,
-                    engine: "B2_01".to_string(),
-                    event_type: "RECONCILIATION_MISMATCH".to_string(),
-                    mode: cfg.mode.as_str().to_string(),
-                    hour_ts_ms: closed_hour_ts_ms,
-                    symbol: "UNIVERSE".to_string(),
-                    side: String::new(),
-                    order_link_id: String::new(),
-                    qty_1e8: 0,
-                    quote_1e8: 0,
-                    price_1e8: 0,
-                    fee_1e8: 0,
-                    fee_in_base: false,
-                    equity_1e8: eq.raw(),
-                    drift_1e8: drift,
-                    detail: reason.clone(),
-                });
-                let _ = self.notifier.send_message(&format!(
-                    "[VORTEX-M2B-SPOT CRITICAL] HALT_LOCK engaged: {reason}"
-                ));
-                return Err(AppError::ReconciliationMismatch(reason));
+                for d in &report.dust_notices {
+                    let symbol_id = universe
+                        .symbol_id(&d.symbol)
+                        .ok_or_else(|| DomainError::UnknownSymbol(d.symbol.as_str().to_string()))?;
+                    let idx = symbol_id.index();
+                    let price_1e8 = *prices.get(idx).ok_or(DomainError::CorruptStateLength {
+                        field: "prices_1e8",
+                        expected: universe.len(),
+                        actual: prices.len(),
+                    })?;
+                    let min_amt = rules
+                        .get(idx)
+                        .ok_or(DomainError::CorruptStateLength {
+                            field: "rules",
+                            expected: universe.len(),
+                            actual: rules.len(),
+                        })?
+                        .min_order_amt;
+                    let prod = d
+                        .diff_1e8
+                        .checked_mul(price_1e8.raw())
+                        .ok_or(DomainError::ArithmeticOverflow)?;
+                    let excess_notional_1e8 = prod
+                        .checked_add(SCALE_1E8 - 1)
+                        .ok_or(DomainError::ArithmeticOverflow)?
+                        / SCALE_1E8;
+                    self.store.append_audit_entry(&AuditEntry {
+                        ts_ms: server_time_ms,
+                        engine: "B2_01".to_string(),
+                        event_type: "RECONCILIATION_DUST_NOTICE".to_string(),
+                        mode: cfg.mode.as_str().to_string(),
+                        hour_ts_ms: closed_hour_ts_ms,
+                        symbol: d.symbol.as_str().to_string(),
+                        side: String::new(),
+                        order_link_id: String::new(),
+                        qty_1e8: d.diff_1e8,
+                        quote_1e8: excess_notional_1e8,
+                        price_1e8: price_1e8.raw(),
+                        fee_1e8: 0,
+                        fee_in_base: false,
+                        equity_1e8: eq.raw(),
+                        drift_1e8: drift,
+                        detail: format!(
+                            "non-blocking dust excess (< min_order_amt): ledger={} wallet={} diff={} notional_usdt={} min_order_amt={}",
+                            d.ledger_qty_1e8,
+                            d.wallet_qty_1e8,
+                            d.diff_1e8,
+                            Money1e8(excess_notional_1e8).format_fixed(4),
+                            min_amt.format_fixed(2)
+                        ),
+                    })?;
+                }
             }
         }
 
-        let was_halted = ledger.is_halted();
         let mtm_event = ledger.mark_to_market(&prices)?;
-        if matches!(mtm_event, Some(DomainEvent::HardDrawdownHalt { .. }))
-            || (!was_halted && ledger.is_halted())
+        if !was_halted
+            && (matches!(mtm_event, Some(DomainEvent::HardDrawdownHalt { .. }))
+                || ledger.is_halted())
         {
             self.handle_hard_drawdown_halt(
                 &mut ledger,
@@ -350,7 +415,14 @@ impl<'a> RunHourlyCycleUseCase<'a> {
                         .query_order_by_link_id(&ord.symbol, &order_link_id)?;
                     let idx = ord.symbol_id.index();
                     let fill = match existing {
-                        Some(f) => f,
+                        Some(f) => {
+                            if f.symbol != ord.symbol || f.side != ord.side {
+                                return Err(AppError::Domain(DomainError::InvalidParameter(
+                                    "recovered live fill symbol or side mismatch",
+                                )));
+                            }
+                            f
+                        }
                         None => {
                             let quote_spend = if ord.side == OrderSide::Buy {
                                 let max_spend = mul_div_floor_nonneg(
@@ -388,7 +460,7 @@ impl<'a> RunHourlyCycleUseCase<'a> {
 
                     apply_live_fill(universe, &mut ledger, &fill, &rules)?;
                     orders_executed += 1;
-                    last_order_ts_ms = fill.filled_at_ms.max(server_time_ms);
+                    last_order_ts_ms = last_order_ts_ms.max(fill.filled_at_ms).max(server_time_ms);
 
                     let eq = ledger.equity_1e8(&prices)?;
                     let drift = ledger.drift_mtm_1e8(&prices)?;
@@ -417,8 +489,9 @@ impl<'a> RunHourlyCycleUseCase<'a> {
         if orders_executed > 0 {
             let was_halted_post = ledger.is_halted();
             let post_ev = ledger.mark_to_market(&prices)?;
-            if matches!(post_ev, Some(DomainEvent::HardDrawdownHalt { .. }))
-                || (!was_halted_post && ledger.is_halted())
+            if !was_halted_post
+                && (matches!(post_ev, Some(DomainEvent::HardDrawdownHalt { .. }))
+                    || ledger.is_halted())
             {
                 self.handle_hard_drawdown_halt(
                     &mut ledger,
@@ -443,7 +516,7 @@ impl<'a> RunHourlyCycleUseCase<'a> {
         }
 
         let persisted = EnginePersistedState {
-            schema_version: SCHEMA_VERSION,
+            schema_version: STATE_SCHEMA_VERSION,
             symbols: universe.symbols().to_vec(),
             mode: cfg.mode,
             last_processed_hour_ts_ms: closed_hour_ts_ms,
@@ -464,6 +537,7 @@ impl<'a> RunHourlyCycleUseCase<'a> {
             universe,
             &aligned_1h,
             &rules,
+            &persisted.last_prices_1e8,
             common_last_open_ts,
             closed_hour_ts_ms,
             server_time_ms,
@@ -559,6 +633,7 @@ impl<'a> RunHourlyCycleUseCase<'a> {
         universe: &Universe,
         aligned_1h: &[Vec<Candle>],
         rules: &[InstrumentRules],
+        prices: &[Price1e8],
         common_last_open_ts: i64,
         closed_hour_ts_ms: i64,
         server_time_ms: i64,
@@ -576,6 +651,15 @@ impl<'a> RunHourlyCycleUseCase<'a> {
         }
 
         let n = universe.len();
+        if prices.len() != n {
+            return Err(DomainError::CorruptStateLength {
+                field: "prices_1e8",
+                expected: n,
+                actual: prices.len(),
+            }
+            .into());
+        }
+
         let mut bars_4h_vec: Vec<Vec<Candle>> = Vec::with_capacity(n);
         for sym_1h in aligned_1h {
             bars_4h_vec.push(aggregate_1h_to_4h(sym_1h)?);
@@ -584,31 +668,19 @@ impl<'a> RunHourlyCycleUseCase<'a> {
             align_candles_to_common_latest(bars_4h_vec, n, MIN_CLOSED_4H_CANDLES)?;
 
         let sig_4h = compute_a0_4h_signals(&aligned_4h)?;
-        let mut shadow_prices = Vec::with_capacity(n);
-        for sym_bars in &aligned_4h {
-            let last_close =
-                sym_bars
-                    .last()
-                    .map(|c| c.close)
-                    .ok_or(DomainError::InsufficientHistory {
-                        required: MIN_CLOSED_4H_CANDLES,
-                        actual: 0,
-                    })?;
-            shadow_prices.push(Price1e8::from_f64_checked(last_close)?);
-        }
 
         let mut shadow_ledger = match shadow_opt {
             Some(prev) => SpotPortfolioLedger::from_snapshot(prev.portfolio, n)?,
             None => SpotPortfolioLedger::new(cfg.paper_initial_cash_1e8, n)?,
         };
 
-        let _ = shadow_ledger.mark_to_market(&shadow_prices)?;
-        let pre_weights = shadow_ledger.current_weights(&shadow_prices)?;
+        let _ = shadow_ledger.mark_to_market(prices)?;
+        let pre_weights = shadow_ledger.current_weights(prices)?;
         let planned = plan_rebalance_orders(&RebalancePlanInput {
             universe,
             cash_1e8: shadow_ledger.cash_1e8(),
             positions: shadow_ledger.positions(),
-            prices_1e8: &shadow_prices,
+            prices_1e8: prices,
             rules,
             target_weights: &sig_4h.target_weights,
             current_weights: &pre_weights,
@@ -624,23 +696,23 @@ impl<'a> RunHourlyCycleUseCase<'a> {
             ExecutionMode::Paper,
             server_time_ms,
             closed_hour_ts_ms,
-            &shadow_prices,
+            prices,
         )?;
         for row in audit_rows {
             self.store.append_audit_entry(&row)?;
         }
 
         if exec_cnt > 0 {
-            let _ = shadow_ledger.mark_to_market(&shadow_prices)?;
+            let _ = shadow_ledger.mark_to_market(prices)?;
         }
-        shadow_ledger.assert_zero_drift(&shadow_prices)?;
+        shadow_ledger.assert_zero_drift(prices)?;
 
-        let shadow_eq = shadow_ledger.equity_1e8(&shadow_prices)?;
-        let shadow_drift = shadow_ledger.drift_mtm_1e8(&shadow_prices)?;
-        let post_weights = shadow_ledger.current_weights(&shadow_prices)?;
+        let shadow_eq = shadow_ledger.equity_1e8(prices)?;
+        let shadow_drift = shadow_ledger.drift_mtm_1e8(prices)?;
+        let post_weights = shadow_ledger.current_weights(prices)?;
 
         let shadow_state = Shadow4hPersistedState {
-            schema_version: SCHEMA_VERSION,
+            schema_version: STATE_SCHEMA_VERSION,
             symbols: universe.symbols().to_vec(),
             last_processed_4h_close_ts_ms: closed_hour_ts_ms,
             portfolio: shadow_ledger.snapshot(),
@@ -648,7 +720,7 @@ impl<'a> RunHourlyCycleUseCase<'a> {
             last_current_weights: post_weights,
             last_sigma_ann: sig_4h.sigma_ann,
             last_tsmom: sig_4h.tsmom,
-            last_prices_1e8: shadow_prices,
+            last_prices_1e8: prices.to_vec(),
             last_drift_1e8: shadow_drift,
         };
         self.store.save_shadow_4h_state(&shadow_state)?;
@@ -944,51 +1016,63 @@ fn guard_live_order_request(
 fn apply_live_fill(
     universe: &Universe,
     ledger: &mut SpotPortfolioLedger,
-    fill: &crate::domain::types::FillReport,
+    fill: &FillReport,
     rules: &[InstrumentRules],
 ) -> Result<(), DomainError> {
     let symbol_id = universe
         .symbol_id(&fill.symbol)
         .ok_or_else(|| DomainError::UnknownSymbol(fill.symbol.as_str().to_string()))?;
-    let base_precision = rules[symbol_id.index()].base_precision;
+    let rule = rules
+        .get(symbol_id.index())
+        .ok_or(DomainError::CorruptStateLength {
+            field: "rules",
+            expected: universe.len(),
+            actual: rules.len(),
+        })?;
 
-    match fill.side {
-        OrderSide::Buy => {
-            let fee_base = if fill.fee_in_base {
-                Qty1e8(fill.fee_1e8)
-            } else {
-                Qty1e8(mul_div_floor_nonneg(
-                    fill.fee_1e8,
-                    SCALE_1E8,
-                    fill.avg_price_1e8.raw(),
-                )?)
-            };
-            ledger.apply_buy_fill(
-                symbol_id,
-                fill.exec_quote_1e8,
-                fill.exec_qty_base_1e8,
-                fee_base,
-                base_precision,
-            )
-        }
-        OrderSide::Sell => {
-            let fee_usdt = if !fill.fee_in_base {
-                Money1e8(fill.fee_1e8)
-            } else {
-                Money1e8(mul_div_round(
-                    fill.fee_1e8,
-                    fill.avg_price_1e8.raw(),
-                    SCALE_1E8,
-                )?)
-            };
-            ledger.apply_sell_fill(
-                symbol_id,
-                fill.symbol.as_str(),
-                fill.exec_qty_base_1e8,
-                fill.exec_quote_1e8,
-                fee_usdt,
-            )
-        }
+    if fill.fee_1e8 < 0 {
+        return Err(DomainError::NegativeValueNotAllowed("fill.fee_1e8"));
+    }
+    if fill.exec_quote_1e8.raw() <= 0 {
+        return Err(DomainError::InvalidParameter(
+            "live fill exec_quote_1e8 must be positive",
+        ));
+    }
+    if fill.avg_price_1e8.raw() <= 0 {
+        return Err(DomainError::InvalidParameter(
+            "live fill avg_price_1e8 must be positive",
+        ));
+    }
+
+    match (fill.side, fill.fee_in_base) {
+        (OrderSide::Buy, true) => ledger.apply_buy_fill(
+            symbol_id,
+            fill.exec_quote_1e8,
+            fill.exec_qty_base_1e8,
+            Qty1e8(fill.fee_1e8),
+            rule.base_precision,
+        ),
+        (OrderSide::Buy, false) => ledger.apply_buy_fill_quote_fee(
+            symbol_id,
+            fill.exec_quote_1e8,
+            fill.exec_qty_base_1e8,
+            Money1e8(fill.fee_1e8),
+            rule.base_precision,
+        ),
+        (OrderSide::Sell, false) => ledger.apply_sell_fill(
+            symbol_id,
+            fill.symbol.as_str(),
+            fill.exec_qty_base_1e8,
+            fill.exec_quote_1e8,
+            Money1e8(fill.fee_1e8),
+        ),
+        (OrderSide::Sell, true) => ledger.apply_sell_fill_base_fee(
+            symbol_id,
+            fill.symbol.as_str(),
+            fill.exec_qty_base_1e8,
+            fill.exec_quote_1e8,
+            Qty1e8(fill.fee_1e8),
+        ),
     }
 }
 

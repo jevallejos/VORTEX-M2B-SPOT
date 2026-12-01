@@ -90,6 +90,8 @@ struct MockMarket {
     universe: Universe,
     server_time_ms: Mutex<i64>,
     candles_by_sym: Mutex<Vec<Vec<Candle>>>,
+    rules_override: Mutex<HashMap<AssetSymbol, InstrumentRules>>,
+    ticker_bps_offset: Mutex<i128>,
 }
 
 impl MockMarket {
@@ -98,7 +100,27 @@ impl MockMarket {
             universe,
             server_time_ms: Mutex::new(server_time_ms),
             candles_by_sym: Mutex::new(candles_by_sym),
+            rules_override: Mutex::new(HashMap::new()),
+            ticker_bps_offset: Mutex::new(0),
         }
+    }
+
+    fn set_symbol_rules(&self, rule: InstrumentRules) -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = self
+            .rules_override
+            .lock()
+            .map_err(|_| "market rules_override mutex poisoned")?;
+        g.insert(rule.symbol.clone(), rule);
+        Ok(())
+    }
+
+    fn set_ticker_bps_offset(&self, offset_bps: i128) -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = self
+            .ticker_bps_offset
+            .lock()
+            .map_err(|_| "market ticker_bps_offset mutex poisoned")?;
+        *g = offset_bps;
+        Ok(())
     }
 
     fn set_state(
@@ -136,16 +158,25 @@ impl MarketDataPort for MockMarket {
         &self,
         symbols: &[AssetSymbol],
     ) -> Result<Vec<InstrumentRules>, InfraError> {
+        let overrides = self
+            .rules_override
+            .lock()
+            .map_err(|_| InfraError::Io("market rules_override mutex poisoned".to_string()))?;
         Ok(symbols
             .iter()
-            .map(|sym| InstrumentRules {
-                symbol: sym.clone(),
-                base_precision: Qty1e8(100_000),      // 0.001
-                quote_precision: Money1e8(1_000_000), // 0.01
-                min_order_qty: Qty1e8(100_000),
-                min_order_amt: Money1e8(500_000_000), // $5.00
-                tick_size: Price1e8(1_000_000),
-                is_trading: true,
+            .map(|sym| {
+                overrides
+                    .get(sym)
+                    .cloned()
+                    .unwrap_or_else(|| InstrumentRules {
+                        symbol: sym.clone(),
+                        base_precision: Qty1e8(100_000),      // 0.001
+                        quote_precision: Money1e8(1_000_000), // 0.01
+                        min_order_qty: Qty1e8(100_000),
+                        min_order_amt: Money1e8(500_000_000), // $5.00
+                        tick_size: Price1e8(1_000_000),
+                        is_trading: true,
+                    })
             })
             .collect())
     }
@@ -168,6 +199,10 @@ impl MarketDataPort for MockMarket {
 
     fn fetch_tickers(&self, symbols: &[AssetSymbol]) -> Result<Vec<TickerSnapshot>, InfraError> {
         let server_ts = self.fetch_server_time_ms()?;
+        let bps_offset =
+            self.ticker_bps_offset.lock().map(|g| *g).map_err(|_| {
+                InfraError::Io("market ticker_bps_offset mutex poisoned".to_string())
+            })?;
         let guard = self
             .candles_by_sym
             .lock()
@@ -185,11 +220,18 @@ impl MarketDataPort for MockMarket {
                 .find(|c| c.open_ts_ms + ONE_HOUR_MS <= server_ts)
                 .and_then(|c| Price1e8::from_f64_checked(c.close).ok())
                 .unwrap_or(Price1e8(10_000_000_000));
+            let live_price = if bps_offset == 0 {
+                last_closed_price
+            } else {
+                let adj = mul_div_round(last_closed_price.raw(), 10_000 + bps_offset, 10_000)
+                    .map_err(|e| InfraError::Parse(e.to_string()))?;
+                Price1e8(adj)
+            };
             out.push(TickerSnapshot {
                 symbol: sym.clone(),
-                bid1: last_closed_price,
-                ask1: last_closed_price,
-                last: last_closed_price,
+                bid1: live_price,
+                ask1: live_price,
+                last: live_price,
             });
         }
         Ok(out)
@@ -1538,7 +1580,7 @@ fn e2e_six_pair_universe_with_xaut_4h_boundary_live_reconciliation_and_order_lin
         })
         .collect();
     clock.set(hour2_close + 1_000)?;
-    market.set_state(hour2_close + 1_000, candles_h2.clone())?;
+    market.set_state(hour2_close + 1_000, candles_h2)?;
     exec.set_wallet_ts(hour2_close + 1_000)?;
 
     let out2 = uc.run(&live_cfg)?;
@@ -1975,6 +2017,1324 @@ fn hot_load_v110_schema_v2_state_runs_1h_and_4h_and_liquidates_sub_2pct_position
         other => return Err(format!("expected Executed at hour_05_close, got {other:?}").into()),
     }
     assert_eq!(exec.total_calls(), 0);
+
+    Ok(())
+}
+
+fn live_cfg(universe: Universe) -> CycleConfig {
+    CycleConfig {
+        universe,
+        mode: ExecutionMode::LiveSpot,
+        paper_initial_cash_1e8: Money1e8(100_000_000_000),
+        live_execution_env_flag: true,
+        live_ack_valid: true,
+        max_clock_skew_ms: 2_000,
+        recv_window_ms: 5_000,
+    }
+}
+
+fn load_and_verify_audit_rows(
+    path: &Path,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(path)?;
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        assert!(verify_audit_ledger_line(line)?);
+        let parsed: serde_json::Value = serde_json::from_str(line)?;
+        rows.push(parsed);
+    }
+    Ok(rows)
+}
+
+fn build_xaut_only_uptrend(n: usize, count: usize) -> Vec<Vec<Candle>> {
+    (0..n)
+        .map(|i| {
+            if i == 5 {
+                // Close reaches ~$3,599.80 at 603 bars and rises $1.00/hour thereafter
+                build_uptrend_1h(count, 2997.0, 1.0)
+            } else {
+                build_uptrend_1h(count, 200.0, -0.05)
+            }
+        })
+        .collect()
+}
+
+struct DustLiveExecutionPort {
+    universe: Universe,
+    wallet: Mutex<WalletSnapshot>,
+    buy_remainders_1e8: Mutex<Vec<i128>>,
+    fills: Mutex<HashMap<String, FillReport>>,
+    seq: AtomicUsize,
+}
+
+impl DustLiveExecutionPort {
+    fn new(
+        universe: Universe,
+        initial_usdt_1e8: Money1e8,
+        fetched_at_ms: i64,
+        buy_remainders_1e8: Vec<i128>,
+    ) -> Self {
+        let n = universe.len();
+        Self {
+            universe,
+            wallet: Mutex::new(WalletSnapshot {
+                usdt_free_1e8: initial_usdt_1e8,
+                usdt_locked_1e8: Money1e8::ZERO,
+                coin_free_1e8: vec![Qty1e8::ZERO; n],
+                coin_locked_1e8: vec![Qty1e8::ZERO; n],
+                fetched_at_ms,
+            }),
+            buy_remainders_1e8: Mutex::new(buy_remainders_1e8),
+            fills: Mutex::new(HashMap::new()),
+            seq: AtomicUsize::new(1),
+        }
+    }
+
+    fn set_wallet_ts(&self, ts_ms: i64) -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = self
+            .wallet
+            .lock()
+            .map_err(|_| "dust mock wallet mutex poisoned")?;
+        g.fetched_at_ms = ts_ms;
+        Ok(())
+    }
+
+    fn deposit_usdt(&self, add_usdt: Money1e8) -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = self
+            .wallet
+            .lock()
+            .map_err(|_| "dust mock wallet mutex poisoned")?;
+        g.usdt_free_1e8 = g.usdt_free_1e8.checked_add(add_usdt)?;
+        Ok(())
+    }
+
+    fn set_coin_free(
+        &self,
+        symbol_idx: usize,
+        qty: Qty1e8,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = self
+            .wallet
+            .lock()
+            .map_err(|_| "dust mock wallet mutex poisoned")?;
+        g.coin_free_1e8[symbol_idx] = qty;
+        Ok(())
+    }
+
+    fn wallet_snapshot(&self) -> Result<WalletSnapshot, Box<dyn std::error::Error>> {
+        let g = self
+            .wallet
+            .lock()
+            .map_err(|_| "dust mock wallet mutex poisoned")?;
+        Ok(g.clone())
+    }
+}
+
+impl SpotExecutionPort for DustLiveExecutionPort {
+    fn fetch_wallet_snapshot(&self, _universe: &Universe) -> Result<WalletSnapshot, InfraError> {
+        self.wallet
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| InfraError::Io("dust mock wallet mutex poisoned".to_string()))
+    }
+
+    fn query_order_by_link_id(
+        &self,
+        _symbol: &AssetSymbol,
+        order_link_id: &str,
+    ) -> Result<Option<FillReport>, InfraError> {
+        let g = self
+            .fills
+            .lock()
+            .map_err(|_| InfraError::Io("dust mock fills mutex poisoned".to_string()))?;
+        Ok(g.get(order_link_id).cloned())
+    }
+
+    fn execute_spot_order(&self, req: &OrderRequest) -> Result<FillReport, InfraError> {
+        if req.side != OrderSide::Buy {
+            return Err(InfraError::Config(
+                "DustLiveExecutionPort unexpected non-Buy order".to_string(),
+            ));
+        }
+
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        let order_id = format!("dust_order_{seq}");
+        let idx = self
+            .universe
+            .symbol_id(&req.symbol)
+            .ok_or_else(|| InfraError::Parse(format!("unknown symbol {}", req.symbol)))?
+            .index();
+
+        let rem_1e8 = {
+            let mut rems = self
+                .buy_remainders_1e8
+                .lock()
+                .map_err(|_| InfraError::Io("dust buy_remainders mutex poisoned".to_string()))?;
+            if rems.is_empty() {
+                0i128
+            } else {
+                rems.remove(0)
+            }
+        };
+
+        let quote_spent = req.quote_spend_1e8;
+        let raw_gross = Qty1e8(
+            mul_div_floor_nonneg(quote_spent.raw(), SCALE_1E8, req.reference_price_1e8.raw())
+                .map_err(|e| InfraError::Parse(e.to_string()))?,
+        );
+        let fee_base = Qty1e8(
+            mul_div_floor_nonneg(raw_gross.raw(), 10, 10_000)
+                .map_err(|e| InfraError::Parse(e.to_string()))?,
+        );
+        let net_floored = raw_gross
+            .checked_sub(fee_base)
+            .and_then(|q| q.floor_to_step(req.base_precision))
+            .map_err(|e| InfraError::Parse(e.to_string()))?;
+        let actual_wallet_credit = net_floored
+            .checked_add(Qty1e8(rem_1e8))
+            .map_err(|e| InfraError::Parse(e.to_string()))?;
+        let reported_gross = actual_wallet_credit
+            .checked_add(fee_base)
+            .map_err(|e| InfraError::Parse(e.to_string()))?;
+
+        let filled_at_ms = {
+            let mut wallet = self
+                .wallet
+                .lock()
+                .map_err(|_| InfraError::Io("dust mock wallet mutex poisoned".to_string()))?;
+            wallet.usdt_free_1e8 = wallet
+                .usdt_free_1e8
+                .checked_sub(quote_spent)
+                .map_err(|e| InfraError::Parse(e.to_string()))?;
+            wallet.coin_free_1e8[idx] = wallet.coin_free_1e8[idx]
+                .checked_add(actual_wallet_credit)
+                .map_err(|e| InfraError::Parse(e.to_string()))?;
+            wallet.fetched_at_ms
+        };
+
+        let fill = FillReport {
+            symbol: req.symbol.clone(),
+            side: OrderSide::Buy,
+            order_id,
+            order_link_id: req.order_link_id.clone(),
+            exec_qty_base_1e8: reported_gross,
+            exec_quote_1e8: quote_spent,
+            avg_price_1e8: req.reference_price_1e8,
+            fee_1e8: fee_base.raw(),
+            fee_in_base: true,
+            filled_at_ms,
+        };
+
+        let mut fills = self
+            .fills
+            .lock()
+            .map_err(|_| InfraError::Io("dust mock fills mutex poisoned".to_string()))?;
+        fills.insert(req.order_link_id.clone(), fill.clone());
+        Ok(fill)
+    }
+}
+
+struct NonStandardFeeLiveExecPort {
+    universe: Universe,
+    wallet: Mutex<WalletSnapshot>,
+    fills: Mutex<HashMap<String, FillReport>>,
+    seq: AtomicUsize,
+}
+
+impl NonStandardFeeLiveExecPort {
+    fn new(universe: Universe, initial_usdt_1e8: Money1e8, fetched_at_ms: i64) -> Self {
+        let n = universe.len();
+        Self {
+            universe,
+            wallet: Mutex::new(WalletSnapshot {
+                usdt_free_1e8: initial_usdt_1e8,
+                usdt_locked_1e8: Money1e8::ZERO,
+                coin_free_1e8: vec![Qty1e8::ZERO; n],
+                coin_locked_1e8: vec![Qty1e8::ZERO; n],
+                fetched_at_ms,
+            }),
+            fills: Mutex::new(HashMap::new()),
+            seq: AtomicUsize::new(1),
+        }
+    }
+
+    fn set_wallet_ts(&self, ts_ms: i64) -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = self
+            .wallet
+            .lock()
+            .map_err(|_| "nonstandard fee wallet mutex poisoned")?;
+        g.fetched_at_ms = ts_ms;
+        Ok(())
+    }
+
+    fn wallet_snapshot(&self) -> Result<WalletSnapshot, Box<dyn std::error::Error>> {
+        let g = self
+            .wallet
+            .lock()
+            .map_err(|_| "nonstandard fee wallet mutex poisoned")?;
+        Ok(g.clone())
+    }
+}
+
+impl SpotExecutionPort for NonStandardFeeLiveExecPort {
+    fn fetch_wallet_snapshot(&self, _universe: &Universe) -> Result<WalletSnapshot, InfraError> {
+        self.wallet
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| InfraError::Io("nonstandard fee wallet mutex poisoned".to_string()))
+    }
+
+    fn query_order_by_link_id(
+        &self,
+        _symbol: &AssetSymbol,
+        order_link_id: &str,
+    ) -> Result<Option<FillReport>, InfraError> {
+        let g = self
+            .fills
+            .lock()
+            .map_err(|_| InfraError::Io("nonstandard fee fills mutex poisoned".to_string()))?;
+        Ok(g.get(order_link_id).cloned())
+    }
+
+    fn execute_spot_order(&self, req: &OrderRequest) -> Result<FillReport, InfraError> {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        let order_id = format!("nonstd_order_{seq}");
+        let idx = self
+            .universe
+            .symbol_id(&req.symbol)
+            .ok_or_else(|| InfraError::Parse(format!("unknown symbol {}", req.symbol)))?
+            .index();
+
+        let fill = {
+            let mut wallet = self
+                .wallet
+                .lock()
+                .map_err(|_| InfraError::Io("nonstandard fee wallet mutex poisoned".to_string()))?;
+
+            match req.side {
+                OrderSide::Buy => {
+                    // Non-standard Buy fee charged in quote currency (USDT): fee_in_base = false.
+                    // Wallet debits exec_quote + fee_usdt and credits full exec_qty_base.
+                    let exec_quote = req.quote_spend_1e8;
+                    let fee_usdt = Money1e8(
+                        mul_div_round(exec_quote.raw(), 10, 10_000)
+                            .map_err(|e| InfraError::Parse(e.to_string()))?,
+                    );
+                    let total_outlay = exec_quote
+                        .checked_add(fee_usdt)
+                        .map_err(|e| InfraError::Parse(e.to_string()))?;
+                    let raw_qty = Qty1e8(
+                        mul_div_floor_nonneg(
+                            exec_quote.raw(),
+                            SCALE_1E8,
+                            req.reference_price_1e8.raw(),
+                        )
+                        .map_err(|e| InfraError::Parse(e.to_string()))?,
+                    );
+                    let exec_qty_base = raw_qty
+                        .floor_to_step(req.base_precision)
+                        .map_err(|e| InfraError::Parse(e.to_string()))?;
+
+                    wallet.usdt_free_1e8 = wallet
+                        .usdt_free_1e8
+                        .checked_sub(total_outlay)
+                        .map_err(|e| InfraError::Parse(e.to_string()))?;
+                    wallet.coin_free_1e8[idx] = wallet.coin_free_1e8[idx]
+                        .checked_add(exec_qty_base)
+                        .map_err(|e| InfraError::Parse(e.to_string()))?;
+
+                    FillReport {
+                        symbol: req.symbol.clone(),
+                        side: OrderSide::Buy,
+                        order_id,
+                        order_link_id: req.order_link_id.clone(),
+                        exec_qty_base_1e8: exec_qty_base,
+                        exec_quote_1e8: exec_quote,
+                        avg_price_1e8: req.reference_price_1e8,
+                        fee_1e8: fee_usdt.raw(),
+                        fee_in_base: false,
+                        filled_at_ms: wallet.fetched_at_ms,
+                    }
+                }
+                OrderSide::Sell => {
+                    // Non-standard Sell fee charged in base coin: fee_in_base = true.
+                    // Wallet credits full exec_quote and debits exec_qty_base + fee_base.
+                    let total_base_debited = req.base_qty_1e8;
+                    let fee_base = Qty1e8(
+                        mul_div_floor_nonneg(total_base_debited.raw(), 10, 10_000)
+                            .map_err(|e| InfraError::Parse(e.to_string()))?,
+                    );
+                    let exec_qty_base = total_base_debited
+                        .checked_sub(fee_base)
+                        .map_err(|e| InfraError::Parse(e.to_string()))?;
+                    let exec_quote = Money1e8(
+                        mul_div_floor_nonneg(
+                            exec_qty_base.raw(),
+                            req.reference_price_1e8.raw(),
+                            SCALE_1E8,
+                        )
+                        .map_err(|e| InfraError::Parse(e.to_string()))?,
+                    );
+
+                    wallet.coin_free_1e8[idx] = wallet.coin_free_1e8[idx]
+                        .checked_sub(total_base_debited)
+                        .map_err(|e| InfraError::Parse(e.to_string()))?;
+                    wallet.usdt_free_1e8 = wallet
+                        .usdt_free_1e8
+                        .checked_add(exec_quote)
+                        .map_err(|e| InfraError::Parse(e.to_string()))?;
+
+                    FillReport {
+                        symbol: req.symbol.clone(),
+                        side: OrderSide::Sell,
+                        order_id,
+                        order_link_id: req.order_link_id.clone(),
+                        exec_qty_base_1e8: exec_qty_base,
+                        exec_quote_1e8: exec_quote,
+                        avg_price_1e8: req.reference_price_1e8,
+                        fee_1e8: fee_base.raw(),
+                        fee_in_base: true,
+                        filled_at_ms: wallet.fetched_at_ms,
+                    }
+                }
+            }
+        };
+
+        let mut fills = self
+            .fills
+            .lock()
+            .map_err(|_| InfraError::Io("nonstandard fee fills mutex poisoned".to_string()))?;
+        fills.insert(req.order_link_id.clone(), fill.clone());
+        Ok(fill)
+    }
+}
+
+#[test]
+fn live_spot_three_xaut_buys_sub_min_order_amt_dust_no_halt_and_asymmetric_guards() -> TestResult {
+    let universe = Universe::default_universe()?;
+    let n = universe.len();
+    let xaut_sym = universe.symbols()[5].clone();
+    let xaut_rule = InstrumentRules {
+        symbol: xaut_sym,
+        base_precision: Qty1e8(1_000),        // 0.00001 XAUT
+        quote_precision: Money1e8(1_000_000), // 0.01 USDT
+        min_order_qty: Qty1e8(1_000),         // 0.00001 XAUT
+        min_order_amt: Money1e8(500_000_000), // $5.00
+        tick_size: Price1e8(1_000_000),
+        is_trading: true,
+    };
+
+    // Part 1: 3 consecutive XAUTUSDT buys accumulating wallet - ledger = +1_300 (0.000013 XAUT, ~$0.047 < $5.00)
+    let dir = TempDirGuard::create("live_xaut_dust_guards")?;
+    let store = FsStateStore::new(dir.path().join("state"), dir.path().join("logs"))?;
+    let cfg = live_cfg(universe.clone());
+
+    let hour1_close = BASE_UTC_MIDNIGHT_MS + 603 * ONE_HOUR_MS;
+    let clock = MockClock::new(hour1_close + 1_000);
+    let market = MockMarket::new(
+        universe.clone(),
+        hour1_close + 1_000,
+        build_xaut_only_uptrend(n, 603),
+    );
+    market.set_symbol_rules(xaut_rule.clone())?;
+    let exec = DustLiveExecutionPort::new(
+        universe.clone(),
+        Money1e8(20_000_000_000), // $200.00 initial USDT
+        hour1_close + 1_000,
+        vec![433, 433, 434], // sum = 1_300 = 0.000013 XAUT
+    );
+    let notifier = SpyNotifier::default();
+    let uc = RunHourlyCycleUseCase::new(&clock, &market, &exec, &store, &notifier);
+
+    // Buy #1 (+433 remainder)
+    let out1 = uc.run(&cfg)?;
+    assert!(matches!(
+        out1,
+        CycleOutcome::Executed {
+            orders_executed: 1,
+            drift_1e8: 0,
+            halted: false,
+            ..
+        }
+    ));
+
+    // Buy #2 after external +$300 USDT deposit (+433 remainder => cumulative 866)
+    let hour2_close = BASE_UTC_MIDNIGHT_MS + 604 * ONE_HOUR_MS;
+    exec.deposit_usdt(Money1e8(30_000_000_000))?;
+    clock.set(hour2_close + 1_000)?;
+    market.set_state(hour2_close + 1_000, build_xaut_only_uptrend(n, 604))?;
+    exec.set_wallet_ts(hour2_close + 1_000)?;
+    let out2 = uc.run(&cfg)?;
+    assert!(matches!(
+        out2,
+        CycleOutcome::Executed {
+            orders_executed: 1,
+            drift_1e8: 0,
+            halted: false,
+            ..
+        }
+    ));
+
+    // Buy #3 after external +$500 USDT deposit (+434 remainder => cumulative 1_300)
+    let hour3_close = BASE_UTC_MIDNIGHT_MS + 605 * ONE_HOUR_MS;
+    exec.deposit_usdt(Money1e8(50_000_000_000))?;
+    clock.set(hour3_close + 1_000)?;
+    market.set_state(hour3_close + 1_000, build_xaut_only_uptrend(n, 605))?;
+    exec.set_wallet_ts(hour3_close + 1_000)?;
+    let out3 = uc.run(&cfg)?;
+    assert!(matches!(
+        out3,
+        CycleOutcome::Executed {
+            orders_executed: 1,
+            drift_1e8: 0,
+            halted: false,
+            ..
+        }
+    ));
+
+    let st_h3 = store
+        .load_primary_state(&universe)?
+        .ok_or("missing primary state after buy #3")?;
+    let wallet_h3 = exec.wallet_snapshot()?;
+    assert_eq!(
+        wallet_h3.coin_free_1e8[5].raw() - st_h3.portfolio.positions[5].qty_1e8.raw(),
+        1_300
+    );
+
+    // Cycle 4: reconciles wallet - ledger = +1_300 (~$0.047 < $5.00) -> dust notice, NO HALT_LOCK
+    let hour4_close = BASE_UTC_MIDNIGHT_MS + 606 * ONE_HOUR_MS;
+    clock.set(hour4_close + 1_000)?;
+    market.set_state(hour4_close + 1_000, build_xaut_only_uptrend(n, 606))?;
+    exec.set_wallet_ts(hour4_close + 1_000)?;
+    let out4 = uc.run(&cfg)?;
+    assert!(matches!(
+        out4,
+        CycleOutcome::Executed {
+            drift_1e8: 0,
+            halted: false,
+            ..
+        }
+    ));
+    assert!(!store.has_halt_lock()?);
+
+    let audit_rows = load_and_verify_audit_rows(&store.audit_ledger_path())?;
+    assert!(!audit_rows.is_empty());
+    for row in &audit_rows {
+        assert_eq!(row["drift_1e8"].as_i64(), Some(0));
+    }
+    let dust_rows: Vec<&serde_json::Value> = audit_rows
+        .iter()
+        .filter(|r| r["event_type"].as_str() == Some("RECONCILIATION_DUST_NOTICE"))
+        .collect();
+    assert_eq!(dust_rows.len(), 1);
+    assert_eq!(dust_rows[0]["symbol"].as_str(), Some("XAUTUSDT"));
+    assert_eq!(dust_rows[0]["qty_1e8"].as_i64(), Some(1_300));
+
+    // Part 2: tradable excess wallet - ledger = +0.002 XAUT (200_000, ~$7.36 >= $5.00) -> HALT_LOCK
+    let st_h4 = store
+        .load_primary_state(&universe)?
+        .ok_or("missing primary state after cycle 4")?;
+    let hour5_close = BASE_UTC_MIDNIGHT_MS + 607 * ONE_HOUR_MS;
+    clock.set(hour5_close + 1_000)?;
+    market.set_state(hour5_close + 1_000, build_xaut_only_uptrend(n, 607))?;
+    market.set_ticker_bps_offset(211)?; // ~$3,680/XAUT => 0.002 XAUT ~= $7.36 >= $5.00
+    exec.set_wallet_ts(hour5_close + 1_000)?;
+    exec.set_coin_free(
+        5,
+        st_h4.portfolio.positions[5]
+            .qty_1e8
+            .checked_add(Qty1e8(200_000))?,
+    )?;
+
+    let res5 = uc.run(&cfg);
+    match res5 {
+        Err(AppError::ReconciliationMismatch(msg)) => {
+            assert!(msg.contains("XAUTUSDT"), "unexpected mismatch msg: {msg}");
+            assert!(
+                msg.contains("diff=200000"),
+                "unexpected mismatch msg: {msg}"
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected ReconciliationMismatch for tradable excess, got {other:?}"
+            )
+            .into())
+        }
+    }
+    assert!(store.has_halt_lock()?);
+
+    // Part 3: fresh dir, wallet shortfall wallet - ledger = -0.00002 XAUT (-2_000, ~$0.07 < $5.00) -> HALT_LOCK
+    let dir_short = TempDirGuard::create("live_xaut_shortfall_guard")?;
+    let store_short = FsStateStore::new(
+        dir_short.path().join("state"),
+        dir_short.path().join("logs"),
+    )?;
+    let clock_short = MockClock::new(hour1_close + 1_000);
+    let market_short = MockMarket::new(
+        universe.clone(),
+        hour1_close + 1_000,
+        build_xaut_only_uptrend(n, 603),
+    );
+    market_short.set_symbol_rules(xaut_rule)?;
+    let exec_short = DustLiveExecutionPort::new(
+        universe.clone(),
+        Money1e8(20_000_000_000),
+        hour1_close + 1_000,
+        vec![0],
+    );
+    let notifier_short = SpyNotifier::default();
+    let uc_short = RunHourlyCycleUseCase::new(
+        &clock_short,
+        &market_short,
+        &exec_short,
+        &store_short,
+        &notifier_short,
+    );
+
+    let out_s1 = uc_short.run(&cfg)?;
+    assert!(matches!(
+        out_s1,
+        CycleOutcome::Executed {
+            orders_executed: 1,
+            drift_1e8: 0,
+            halted: false,
+            ..
+        }
+    ));
+    let st_s1 = store_short
+        .load_primary_state(&universe)?
+        .ok_or("missing primary state in shortfall test")?;
+    let ledger_xaut_s1 = st_s1.portfolio.positions[5].qty_1e8;
+    assert!(ledger_xaut_s1 > Qty1e8(2_000));
+
+    clock_short.set(hour2_close + 1_000)?;
+    market_short.set_state(hour2_close + 1_000, build_xaut_only_uptrend(n, 604))?;
+    exec_short.set_wallet_ts(hour2_close + 1_000)?;
+    exec_short.set_coin_free(5, ledger_xaut_s1.checked_sub(Qty1e8(2_000))?)?;
+
+    let res_short = uc_short.run(&cfg);
+    match res_short {
+        Err(AppError::ReconciliationMismatch(msg)) => {
+            assert!(msg.contains("XAUTUSDT"), "unexpected shortfall msg: {msg}");
+            assert!(
+                msg.contains("diff=-2000"),
+                "unexpected shortfall msg: {msg}"
+            );
+        }
+        other => {
+            return Err(
+                format!("expected ReconciliationMismatch for shortfall, got {other:?}").into(),
+            )
+        }
+    }
+    assert!(store_short.has_halt_lock()?);
+
+    Ok(())
+}
+
+#[test]
+fn live_spot_apply_live_fill_nonstandard_fee_currencies_zero_drift_and_clean_reconcile(
+) -> TestResult {
+    let universe = Universe::default_universe()?;
+    let n = universe.len();
+    let dir = TempDirGuard::create("live_nonstandard_fees")?;
+    let store = FsStateStore::new(dir.path().join("state"), dir.path().join("logs"))?;
+    let cfg = live_cfg(universe.clone());
+    let initial_cash = Money1e8(100_000_000_000); // $1,000.00
+
+    // Cycle 1: BTCUSDT uptrend -> Buy with fee_in_base = false (fee charged in USDT quote)
+    let hour1_close = BASE_UTC_MIDNIGHT_MS + 603 * ONE_HOUR_MS;
+    let clock = MockClock::new(hour1_close + 1_000);
+    let market = MockMarket::new(
+        universe.clone(),
+        hour1_close + 1_000,
+        build_universe(n, 603, 1),
+    );
+    let exec = NonStandardFeeLiveExecPort::new(universe.clone(), initial_cash, hour1_close + 1_000);
+    let notifier = SpyNotifier::default();
+    let uc = RunHourlyCycleUseCase::new(&clock, &market, &exec, &store, &notifier);
+
+    let out1 = uc.run(&cfg)?;
+    assert!(matches!(
+        out1,
+        CycleOutcome::Executed {
+            orders_executed: 1,
+            drift_1e8: 0,
+            halted: false,
+            ..
+        }
+    ));
+    let st_h1 = store
+        .load_primary_state(&universe)?
+        .ok_or("missing primary state after nonstandard buy")?;
+    let w_h1 = exec.wallet_snapshot()?;
+    assert!(st_h1.portfolio.positions[0].qty_1e8 > Qty1e8::ZERO);
+    assert_eq!(st_h1.portfolio.positions[0].qty_1e8, w_h1.coin_free_1e8[0]);
+    assert_eq!(st_h1.portfolio.cash_1e8, w_h1.usdt_free_1e8);
+    assert!(st_h1.portfolio.cum_buy_fees_usdt_est_1e8 > Money1e8::ZERO);
+    assert_eq!(st_h1.portfolio.cum_buy_fees_base_1e8[0], Qty1e8::ZERO);
+    assert_eq!(st_h1.last_drift_1e8, 0);
+
+    // Cycle 2: reconciles Buy cleanly (zero base discrepancies, zero false EXTERNAL_WITHDRAWAL),
+    // then trend reverses -> Sell with fee_in_base = true (fee charged in BTC base coin)
+    let hour2_close = BASE_UTC_MIDNIGHT_MS + 604 * ONE_HOUR_MS;
+    clock.set(hour2_close + 1_000)?;
+    market.set_state(hour2_close + 1_000, build_universe(n, 604, 0))?;
+    exec.set_wallet_ts(hour2_close + 1_000)?;
+
+    let out2 = uc.run(&cfg)?;
+    assert!(matches!(
+        out2,
+        CycleOutcome::Executed {
+            orders_executed: 1,
+            drift_1e8: 0,
+            halted: false,
+            ..
+        }
+    ));
+    let st_h2 = store
+        .load_primary_state(&universe)?
+        .ok_or("missing primary state after nonstandard sell")?;
+    let w_h2 = exec.wallet_snapshot()?;
+    assert_eq!(st_h2.portfolio.positions[0].qty_1e8, Qty1e8::ZERO);
+    assert_eq!(w_h2.coin_free_1e8[0], Qty1e8::ZERO);
+    assert_eq!(st_h2.portfolio.cash_1e8, w_h2.usdt_free_1e8);
+    assert_eq!(st_h2.portfolio.cum_sell_fees_usdt_1e8, Money1e8::ZERO);
+    assert_eq!(st_h2.portfolio.total_deposits_1e8, initial_cash);
+    assert_eq!(st_h2.last_drift_1e8, 0);
+
+    // Cycle 3: reconciles post-Sell wallet cleanly (zero base discrepancies, zero false EXTERNAL_DEPOSIT)
+    let hour3_close = BASE_UTC_MIDNIGHT_MS + 605 * ONE_HOUR_MS;
+    clock.set(hour3_close + 1_000)?;
+    market.set_state(hour3_close + 1_000, build_universe(n, 605, 0))?;
+    exec.set_wallet_ts(hour3_close + 1_000)?;
+
+    let out3 = uc.run(&cfg)?;
+    assert!(matches!(
+        out3,
+        CycleOutcome::Executed {
+            orders_executed: 0,
+            drift_1e8: 0,
+            halted: false,
+            ..
+        }
+    ));
+    assert!(!store.has_halt_lock()?);
+
+    let st_h3 = store
+        .load_primary_state(&universe)?
+        .ok_or("missing primary state after cycle 3")?;
+    assert_eq!(st_h3.portfolio.total_deposits_1e8, initial_cash);
+    assert_eq!(
+        st_h3.portfolio.cash_1e8,
+        exec.wallet_snapshot()?.usdt_free_1e8
+    );
+    assert_eq!(st_h3.last_drift_1e8, 0);
+
+    let audit_rows = load_and_verify_audit_rows(&store.audit_ledger_path())?;
+    for row in &audit_rows {
+        assert_eq!(row["drift_1e8"].as_i64(), Some(0));
+        let ev = row["event_type"].as_str().ok_or("missing event_type")?;
+        assert_ne!(ev, "EXTERNAL_WITHDRAWAL");
+        assert_ne!(ev, "EXTERNAL_DEPOSIT");
+        assert_ne!(ev, "RECONCILIATION_MISMATCH");
+        assert_ne!(ev, "RECONCILIATION_DUST_NOTICE");
+    }
+
+    let b2_fills: Vec<&serde_json::Value> = audit_rows
+        .iter()
+        .filter(|r| {
+            r["engine"].as_str() == Some("B2_01") && r["event_type"].as_str() == Some("ORDER_FILL")
+        })
+        .collect();
+    assert_eq!(b2_fills.len(), 2);
+    assert_eq!(b2_fills[0]["side"].as_str(), Some("Buy"));
+    assert_eq!(b2_fills[0]["fee_in_base"].as_bool(), Some(false));
+    assert!(b2_fills[0]["fee_1e8"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(b2_fills[1]["side"].as_str(), Some("Sell"));
+    assert_eq!(b2_fills[1]["fee_in_base"].as_bool(), Some(true));
+    assert!(b2_fills[1]["fee_1e8"].as_i64().unwrap_or(0) > 0);
+
+    Ok(())
+}
+
+#[test]
+fn shadow_4h_uses_exact_live_ticker_parity_with_primary_while_signals_stay_closed_4h() -> TestResult
+{
+    let universe = Universe::default_universe()?;
+    let n = universe.len();
+    let hour_04_close = BASE_UTC_MIDNIGHT_MS + 604 * ONE_HOUR_MS; // exact 4h UTC boundary
+    let candles = build_universe(n, 604, n);
+
+    // Run 1: +25 bps live ticker divergence vs closed 4h candle close
+    let dir_div = TempDirGuard::create("shadow_4h_ticker_div")?;
+    let store_div = FsStateStore::new(dir_div.path().join("state"), dir_div.path().join("logs"))?;
+    let clock_div = MockClock::new(hour_04_close + 1_000);
+    let market_div = MockMarket::new(universe.clone(), hour_04_close + 1_000, candles.clone());
+    market_div.set_ticker_bps_offset(25)?; // +25 bps above closed bar close
+    let exec_div = SpyExecutionPort::default();
+    let notifier_div = SpyNotifier::default();
+    let uc_div = RunHourlyCycleUseCase::new(
+        &clock_div,
+        &market_div,
+        &exec_div,
+        &store_div,
+        &notifier_div,
+    );
+
+    let out_div = uc_div.run(&paper_cfg(universe.clone()))?;
+    match out_div {
+        CycleOutcome::Executed {
+            closed_hour_ts_ms,
+            orders_executed,
+            drift_1e8,
+            shadow_4h_updated,
+            halted,
+            ..
+        } => {
+            assert_eq!(closed_hour_ts_ms, hour_04_close);
+            assert!(orders_executed > 0);
+            assert_eq!(drift_1e8, 0);
+            assert!(shadow_4h_updated);
+            assert!(!halted);
+        }
+        other => return Err(format!("expected Executed in +25 bps run, got {other:?}").into()),
+    }
+
+    let primary_div = store_div
+        .load_primary_state(&universe)?
+        .ok_or("missing primary state in +25 bps run")?;
+    let shadow_div = store_div
+        .load_shadow_4h_state(&universe)?
+        .ok_or("missing shadow 4h state in +25 bps run")?;
+
+    // Exact 0.00 bps parity between primary and shadow live ticker pricing
+    assert_eq!(primary_div.last_prices_1e8, shadow_div.last_prices_1e8);
+    assert_eq!(primary_div.last_drift_1e8, 0);
+    assert_eq!(shadow_div.last_drift_1e8, 0);
+
+    let mut candle_close_prices = Vec::with_capacity(n);
+    for (i, series) in candles.iter().enumerate() {
+        let last_4h_close = series.last().ok_or("missing last 1h candle")?.close;
+        let candle_p = Price1e8::from_f64_checked(last_4h_close)?;
+        let expected_live_p = Price1e8(mul_div_round(candle_p.raw(), 10_025, 10_000)?);
+        assert_eq!(primary_div.last_prices_1e8[i], expected_live_p);
+        assert_eq!(shadow_div.last_prices_1e8[i], expected_live_p);
+        assert_ne!(primary_div.last_prices_1e8[i], candle_p);
+        let bps_diff = ((primary_div.last_prices_1e8[i].raw() - candle_p.raw()) as f64)
+            / (candle_p.raw() as f64)
+            * 10_000.0;
+        assert!(
+            (bps_diff - 25.0).abs() < 0.01,
+            "expected +25 bps divergence, got {bps_diff}"
+        );
+        candle_close_prices.push(candle_p);
+    }
+
+    // Verify EVERY ORDER_FILL audit row for BOTH B2_01 and A0_4H used the live ticker price
+    let audit_rows = load_and_verify_audit_rows(&store_div.audit_ledger_path())?;
+    let mut b2_fill_count = 0usize;
+    let mut a0_fill_count = 0usize;
+    for row in &audit_rows {
+        assert_eq!(row["drift_1e8"].as_i64(), Some(0));
+        if row["event_type"].as_str() != Some("ORDER_FILL") {
+            continue;
+        }
+        let engine = row["engine"].as_str().ok_or("missing engine")?;
+        if engine == "B2_01" {
+            b2_fill_count += 1;
+        } else if engine == "A0_4H" {
+            a0_fill_count += 1;
+        }
+        let sym_str = row["symbol"].as_str().ok_or("missing symbol")?;
+        let side = row["side"].as_str().ok_or("missing side")?;
+        let fill_price = i128::from(row["price_1e8"].as_i64().ok_or("missing price_1e8")?);
+        let sym_idx = universe
+            .symbol_id_by_str(sym_str)
+            .ok_or("unknown symbol in audit row")?
+            .index();
+        let slip_num = if side == "Buy" { 10_002i128 } else { 9_998i128 };
+        let expected_from_ticker =
+            mul_div_round(primary_div.last_prices_1e8[sym_idx].raw(), slip_num, 10_000)?;
+        let from_candle_close =
+            mul_div_round(candle_close_prices[sym_idx].raw(), slip_num, 10_000)?;
+        assert_eq!(fill_price, expected_from_ticker);
+        assert_ne!(fill_price, from_candle_close);
+    }
+    assert!(b2_fill_count > 0);
+    assert!(a0_fill_count > 0);
+
+    // Run 2: fresh dir with 0 bps ticker offset -> A0_4H signals must be bit-for-bit identical
+    let dir_zero = TempDirGuard::create("shadow_4h_ticker_zero")?;
+    let store_zero =
+        FsStateStore::new(dir_zero.path().join("state"), dir_zero.path().join("logs"))?;
+    let clock_zero = MockClock::new(hour_04_close + 1_000);
+    let market_zero = MockMarket::new(universe.clone(), hour_04_close + 1_000, candles);
+    let exec_zero = SpyExecutionPort::default();
+    let notifier_zero = SpyNotifier::default();
+    let uc_zero = RunHourlyCycleUseCase::new(
+        &clock_zero,
+        &market_zero,
+        &exec_zero,
+        &store_zero,
+        &notifier_zero,
+    );
+
+    let out_zero = uc_zero.run(&paper_cfg(universe.clone()))?;
+    assert!(matches!(
+        out_zero,
+        CycleOutcome::Executed {
+            drift_1e8: 0,
+            shadow_4h_updated: true,
+            ..
+        }
+    ));
+
+    let shadow_zero = store_zero
+        .load_shadow_4h_state(&universe)?
+        .ok_or("missing shadow 4h state in 0 bps run")?;
+    assert_ne!(shadow_div.last_prices_1e8, shadow_zero.last_prices_1e8);
+    assert_eq!(shadow_div.last_tsmom.len(), shadow_zero.last_tsmom.len());
+    for (&a, &b) in shadow_div
+        .last_tsmom
+        .iter()
+        .zip(shadow_zero.last_tsmom.iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    assert_eq!(
+        shadow_div.last_sigma_ann.len(),
+        shadow_zero.last_sigma_ann.len()
+    );
+    for (&a, &b) in shadow_div
+        .last_sigma_ann
+        .iter()
+        .zip(shadow_zero.last_sigma_ann.iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    assert_eq!(
+        shadow_div.last_target_weights.len(),
+        shadow_zero.last_target_weights.len()
+    );
+    for (&a, &b) in shadow_div
+        .last_target_weights
+        .iter()
+        .zip(shadow_zero.last_target_weights.iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn hot_load_v111_schema_v2_state_preserves_exact_json_keys_and_zero_drift() -> TestResult {
+    let universe = Universe::default_universe()?;
+    let n = universe.len();
+    let dir = TempDirGuard::create("hot_load_v111_v2")?;
+    let store = FsStateStore::new(dir.path().join("state"), dir.path().join("logs"))?;
+
+    // Literal v1.1.1 primary_state.json (schema_version = 2, 6 default pairs, exact zero book drift)
+    // Book check: cash (450.80) + BTC cost (285.00) + XAUT cost (288.00) = 1023.80
+    //           == deposits (1000.00) + realized_gross (25.00) - sell_fees (1.20)
+    let v111_primary_json = r#"{
+  "schema_version": 2,
+  "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "LINKUSDT", "AVAXUSDT", "XAUTUSDT"],
+  "mode": "paper",
+  "last_processed_hour_ts_ms": 1730167200000,
+  "last_daily_summary_day_utc": 20025,
+  "last_order_ts_ms": 1730167201000,
+  "portfolio": {
+    "cash_1e8": 45080000000,
+    "positions": [
+      {"qty_1e8": 150000000, "cost_basis_usdt_1e8": 28500000000},
+      {"qty_1e8": 0, "cost_basis_usdt_1e8": 0},
+      {"qty_1e8": 0, "cost_basis_usdt_1e8": 0},
+      {"qty_1e8": 0, "cost_basis_usdt_1e8": 0},
+      {"qty_1e8": 0, "cost_basis_usdt_1e8": 0},
+      {"qty_1e8": 8000000, "cost_basis_usdt_1e8": 28800000000}
+    ],
+    "total_deposits_1e8": 100000000000,
+    "realized_pnl_gross_1e8": 2500000000,
+    "cum_sell_fees_usdt_1e8": 120000000,
+    "cum_buy_fees_base_1e8": [150000, 0, 0, 0, 0, 8000],
+    "cum_buy_fees_usdt_est_1e8": 57300000,
+    "twr_index_1e10": 10238000000,
+    "twr_peak_1e10": 10238000000,
+    "last_marked_equity_1e8": 102380000000,
+    "halted": false
+  },
+  "last_target_weights": [0.28, 0.0, 0.0, 0.0, 0.0, 0.28],
+  "last_current_weights": [0.27837468255518655, 0.0, 0.0, 0.0, 0.0, 0.28130494237155693],
+  "last_sigma_ann": [0.25, 0.30, 0.35, 0.32, 0.38, 0.15],
+  "last_tsmom": [0.55, -0.10, -0.15, -0.05, -0.20, 0.45],
+  "last_prices_1e8": [19000000000, 19500000000, 17000000000, 17000000000, 17000000000, 360000000000],
+  "last_drift_1e8": 0
+}"#;
+
+    // Literal v1.1.1 m2b_shadow_4h_state.json (schema_version = 2, 6 default pairs, exact zero book drift)
+    // Book check: cash (608.20) + BTC cost (190.00) + XAUT cost (216.00) = 1014.20
+    //           == deposits (1000.00) + realized_gross (15.00) - sell_fees (0.80)
+    let v111_shadow_json = r#"{
+  "schema_version": 2,
+  "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "LINKUSDT", "AVAXUSDT", "XAUTUSDT"],
+  "last_processed_4h_close_ts_ms": 1730160000000,
+  "portfolio": {
+    "cash_1e8": 60820000000,
+    "positions": [
+      {"qty_1e8": 100000000, "cost_basis_usdt_1e8": 19000000000},
+      {"qty_1e8": 0, "cost_basis_usdt_1e8": 0},
+      {"qty_1e8": 0, "cost_basis_usdt_1e8": 0},
+      {"qty_1e8": 0, "cost_basis_usdt_1e8": 0},
+      {"qty_1e8": 0, "cost_basis_usdt_1e8": 0},
+      {"qty_1e8": 6000000, "cost_basis_usdt_1e8": 21600000000}
+    ],
+    "total_deposits_1e8": 100000000000,
+    "realized_pnl_gross_1e8": 1500000000,
+    "cum_sell_fees_usdt_1e8": 80000000,
+    "cum_buy_fees_base_1e8": [100000, 0, 0, 0, 0, 6000],
+    "cum_buy_fees_usdt_est_1e8": 40600000,
+    "twr_index_1e10": 10142000000,
+    "twr_peak_1e10": 10142000000,
+    "last_marked_equity_1e8": 101420000000,
+    "halted": false
+  },
+  "last_target_weights": [0.19, 0.0, 0.0, 0.0, 0.0, 0.21],
+  "last_current_weights": [0.18733977519226977, 0.0, 0.0, 0.0, 0.0, 0.2129757444291067],
+  "last_sigma_ann": [0.25, 0.30, 0.35, 0.32, 0.38, 0.15],
+  "last_tsmom": [0.50, -0.10, -0.15, -0.05, -0.20, 0.42],
+  "last_prices_1e8": [19000000000, 19500000000, 17000000000, 17000000000, 17000000000, 360000000000],
+  "last_drift_1e8": 0
+}"#;
+
+    let primary_keys_v111 = sorted_state_key_sets(v111_primary_json)?;
+    let shadow_keys_v111 = sorted_state_key_sets(v111_shadow_json)?;
+
+    fs::write(store.primary_state_path(), v111_primary_json)?;
+    fs::write(store.shadow_4h_state_path(), v111_shadow_json)?;
+
+    let build_v111_candles = |count: usize| -> Vec<Vec<Candle>> {
+        (0..n)
+            .map(|i| match i {
+                0 => build_uptrend_1h(count, 100.0, 0.15),  // ~$190.42
+                1 => build_uptrend_1h(count, 105.0, 0.15),  // ETH uptrend -> new buy
+                5 => build_uptrend_1h(count, 2997.0, 1.0),  // ~$3,599.80
+                _ => build_uptrend_1h(count, 200.0, -0.05), // downtrend
+            })
+            .collect()
+    };
+
+    // Cycle 1: 603h (03:00 UTC, non-4h 1h cycle)
+    let hour_03_close = BASE_UTC_MIDNIGHT_MS + 603 * ONE_HOUR_MS;
+    let clock = MockClock::new(hour_03_close + 1_000);
+    let market = MockMarket::new(
+        universe.clone(),
+        hour_03_close + 1_000,
+        build_v111_candles(603),
+    );
+    let exec = SpyExecutionPort::default();
+    let notifier = SpyNotifier::default();
+    let uc = RunHourlyCycleUseCase::new(&clock, &market, &exec, &store, &notifier);
+    let cfg = paper_cfg(universe.clone());
+
+    let out_03 = uc.run(&cfg)?;
+    assert!(matches!(
+        out_03,
+        CycleOutcome::Executed {
+            closed_hour_ts_ms,
+            orders_executed,
+            drift_1e8: 0,
+            shadow_4h_updated: false,
+            halted: false,
+            ..
+        } if closed_hour_ts_ms == hour_03_close && orders_executed > 0
+    ));
+
+    let primary_raw_h1 = fs::read_to_string(store.primary_state_path())?;
+    assert_eq!(sorted_state_key_sets(&primary_raw_h1)?, primary_keys_v111);
+
+    // Cycle 2: 604h (04:00 UTC, exact 4h UTC boundary -> updates both primary and shadow_4h)
+    let hour_04_close = BASE_UTC_MIDNIGHT_MS + 604 * ONE_HOUR_MS;
+    clock.set(hour_04_close + 1_000)?;
+    market.set_state(hour_04_close + 1_000, build_v111_candles(604))?;
+
+    let out_04 = uc.run(&cfg)?;
+    assert!(matches!(
+        out_04,
+        CycleOutcome::Executed {
+            closed_hour_ts_ms,
+            drift_1e8: 0,
+            shadow_4h_updated: true,
+            halted: false,
+            ..
+        } if closed_hour_ts_ms == hour_04_close
+    ));
+
+    let reloaded_primary = store
+        .load_primary_state(&universe)?
+        .ok_or("reloaded primary state missing")?;
+    assert_eq!(reloaded_primary.schema_version, STATE_SCHEMA_VERSION);
+    assert_eq!(reloaded_primary.schema_version, 2);
+    assert_eq!(reloaded_primary.last_processed_hour_ts_ms, hour_04_close);
+    assert_eq!(reloaded_primary.last_drift_1e8, 0);
+    let primary_raw_h2 = fs::read_to_string(store.primary_state_path())?;
+    assert_eq!(sorted_state_key_sets(&primary_raw_h2)?, primary_keys_v111);
+
+    let reloaded_shadow = store
+        .load_shadow_4h_state(&universe)?
+        .ok_or("reloaded shadow 4h state missing")?;
+    assert_eq!(reloaded_shadow.schema_version, STATE_SCHEMA_VERSION);
+    assert_eq!(reloaded_shadow.schema_version, 2);
+    assert_eq!(reloaded_shadow.last_processed_4h_close_ts_ms, hour_04_close);
+    assert_eq!(reloaded_shadow.last_drift_1e8, 0);
+    let shadow_raw_h2 = fs::read_to_string(store.shadow_4h_state_path())?;
+    assert_eq!(sorted_state_key_sets(&shadow_raw_h2)?, shadow_keys_v111);
+
+    let audit_rows = load_and_verify_audit_rows(&store.audit_ledger_path())?;
+    assert!(!audit_rows.is_empty());
+    for row in &audit_rows {
+        assert_eq!(row["drift_1e8"].as_i64(), Some(0));
+    }
+    assert!(audit_rows
+        .iter()
+        .any(|r| r["event_type"].as_str() == Some("SHADOW_4H_CYCLE")));
+    assert_eq!(exec.total_calls(), 0);
+
+    Ok(())
+}
+
+#[test]
+fn persisted_mode_mismatch_fails_closed_and_hard_drawdown_halt_fires_once() -> TestResult {
+    let universe = Universe::default_universe()?;
+    let n = universe.len();
+    let hour1_close = BASE_UTC_MIDNIGHT_MS + 603 * ONE_HOUR_MS;
+    let hour2_close = BASE_UTC_MIDNIGHT_MS + 604 * ONE_HOUR_MS;
+    let hour3_close = BASE_UTC_MIDNIGHT_MS + 605 * ONE_HOUR_MS;
+
+    // Sub-check 1a: Persist mode="paper", attempt --live-spot -> LiveSafetyLockDenied, file untouched
+    let dir_p2l = TempDirGuard::create("mode_mismatch_p2l")?;
+    let store_p2l = FsStateStore::new(dir_p2l.path().join("state"), dir_p2l.path().join("logs"))?;
+    let clock_p2l = MockClock::new(hour1_close + 1_000);
+    let market_p2l = MockMarket::new(
+        universe.clone(),
+        hour1_close + 1_000,
+        build_universe(n, 603, 1),
+    );
+    let spy_exec = SpyExecutionPort::default();
+    let notifier_p2l = SpyNotifier::default();
+    let uc_p2l = RunHourlyCycleUseCase::new(
+        &clock_p2l,
+        &market_p2l,
+        &spy_exec,
+        &store_p2l,
+        &notifier_p2l,
+    );
+
+    assert!(matches!(
+        uc_p2l.run(&paper_cfg(universe.clone()))?,
+        CycleOutcome::Executed { drift_1e8: 0, .. }
+    ));
+    let raw_paper_before = fs::read_to_string(store_p2l.primary_state_path())?;
+    assert!(raw_paper_before.contains("\"mode\": \"paper\""));
+
+    clock_p2l.set(hour2_close + 1_000)?;
+    market_p2l.set_state(hour2_close + 1_000, build_universe(n, 604, 1))?;
+    let res_p2l = uc_p2l.run(&live_cfg(universe.clone()));
+    match res_p2l {
+        Err(AppError::LiveSafetyLockDenied(msg)) => {
+            assert!(
+                msg.contains("does not match requested mode"),
+                "unexpected mode mismatch msg: {msg}"
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected LiveSafetyLockDenied for paper->live-spot, got {other:?}"
+            )
+            .into())
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(store_p2l.primary_state_path())?,
+        raw_paper_before
+    );
+    assert_eq!(spy_exec.total_calls(), 0);
+
+    // Sub-check 1b: Persist mode="live-spot", attempt --paper -> LiveSafetyLockDenied, file untouched
+    let dir_l2p = TempDirGuard::create("mode_mismatch_l2p")?;
+    let store_l2p = FsStateStore::new(dir_l2p.path().join("state"), dir_l2p.path().join("logs"))?;
+    let clock_l2p = MockClock::new(hour1_close + 1_000);
+    let market_l2p = MockMarket::new(
+        universe.clone(),
+        hour1_close + 1_000,
+        build_universe(n, 603, 1),
+    );
+    let live_exec = MockLiveExecutionPort::new(
+        universe.clone(),
+        Money1e8(100_000_000_000),
+        hour1_close + 1_000,
+    );
+    let notifier_l2p = SpyNotifier::default();
+    let uc_l2p_live = RunHourlyCycleUseCase::new(
+        &clock_l2p,
+        &market_l2p,
+        &live_exec,
+        &store_l2p,
+        &notifier_l2p,
+    );
+
+    assert!(matches!(
+        uc_l2p_live.run(&live_cfg(universe.clone()))?,
+        CycleOutcome::Executed { drift_1e8: 0, .. }
+    ));
+    let raw_live_before = fs::read_to_string(store_l2p.primary_state_path())?;
+    assert!(raw_live_before.contains("\"mode\": \"live-spot\""));
+
+    clock_l2p.set(hour2_close + 1_000)?;
+    market_l2p.set_state(hour2_close + 1_000, build_universe(n, 604, 1))?;
+    let spy_exec_l2p = SpyExecutionPort::default();
+    let uc_l2p_paper = RunHourlyCycleUseCase::new(
+        &clock_l2p,
+        &market_l2p,
+        &spy_exec_l2p,
+        &store_l2p,
+        &notifier_l2p,
+    );
+    let res_l2p = uc_l2p_paper.run(&paper_cfg(universe.clone()));
+    match res_l2p {
+        Err(AppError::LiveSafetyLockDenied(msg)) => {
+            assert!(
+                msg.contains("does not match requested mode"),
+                "unexpected mode mismatch msg: {msg}"
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected LiveSafetyLockDenied for live-spot->paper, got {other:?}"
+            )
+            .into())
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(store_l2p.primary_state_path())?,
+        raw_live_before
+    );
+    assert_eq!(spy_exec_l2p.total_calls(), 0);
+
+    // Sub-check 2: In --paper, open full exposure on hour H, crash prices > 25% on hour H+1
+    // (triggering exit sells + >25% drawdown) and run hour H+2 still > 25% DD ->
+    // assert EXACTLY ONE HARD_DRAWDOWN_HALT event across both hours.
+    let dir_dd = TempDirGuard::create("hard_dd_halt_once")?;
+    let store_dd = FsStateStore::new(dir_dd.path().join("state"), dir_dd.path().join("logs"))?;
+    let candles_h = build_universe(n, 603, n);
+    let clock_dd = MockClock::new(hour1_close + 1_000);
+    let market_dd = MockMarket::new(universe.clone(), hour1_close + 1_000, candles_h.clone());
+    let exec_dd = SpyExecutionPort::default();
+    let notifier_dd = SpyNotifier::default();
+    let uc_dd =
+        RunHourlyCycleUseCase::new(&clock_dd, &market_dd, &exec_dd, &store_dd, &notifier_dd);
+    let cfg_paper = paper_cfg(universe);
+
+    // Hour H: open positions across all 6 assets (~99.7% invested)
+    let out_h = uc_dd.run(&cfg_paper)?;
+    assert!(matches!(
+        out_h,
+        CycleOutcome::Executed {
+            orders_executed,
+            drift_1e8: 0,
+            halted: false,
+            ..
+        } if orders_executed == n
+    ));
+    assert!(!store_dd.has_halt_lock()?);
+
+    // Hour H+1: crash all 6 prices by 50% (drawdown ~50% > 25% AND negative TSMOM -> 6 exit sells)
+    let mut candles_h1 = candles_h;
+    for series in &mut candles_h1 {
+        let prev = *series.last().ok_or("missing prev candle for H+1")?;
+        let crash_close = prev.close * 0.50;
+        series.push(Candle {
+            open_ts_ms: BASE_UTC_MIDNIGHT_MS + 603 * ONE_HOUR_MS,
+            open: prev.close,
+            high: prev.close + 0.5,
+            low: crash_close - 0.5,
+            close: crash_close,
+            volume: 100.0,
+            turnover: 100.0 * crash_close,
+        });
+    }
+    clock_dd.set(hour2_close + 1_000)?;
+    market_dd.set_state(hour2_close + 1_000, candles_h1.clone())?;
+
+    let out_h1 = uc_dd.run(&cfg_paper)?;
+    assert!(matches!(
+        out_h1,
+        CycleOutcome::Executed {
+            orders_executed,
+            drift_1e8: 0,
+            halted: true,
+            ..
+        } if orders_executed == n
+    ));
+    assert!(store_dd.has_halt_lock()?);
+
+    // Hour H+2: prices remain crashed (> 25% DD persists) -> must NOT emit another HARD_DRAWDOWN_HALT
+    let mut candles_h2 = candles_h1;
+    for series in &mut candles_h2 {
+        let prev = *series.last().ok_or("missing prev candle for H+2")?;
+        let p = prev.close;
+        series.push(Candle {
+            open_ts_ms: BASE_UTC_MIDNIGHT_MS + 604 * ONE_HOUR_MS,
+            open: p,
+            high: p + 0.5,
+            low: p - 0.5,
+            close: p,
+            volume: 50.0,
+            turnover: 50.0 * p,
+        });
+    }
+    clock_dd.set(hour3_close + 1_000)?;
+    market_dd.set_state(hour3_close + 1_000, candles_h2)?;
+
+    let out_h2 = uc_dd.run(&cfg_paper)?;
+    assert!(matches!(
+        out_h2,
+        CycleOutcome::Executed {
+            orders_executed: 0,
+            drift_1e8: 0,
+            halted: true,
+            ..
+        }
+    ));
+
+    let dd_audit_rows = load_and_verify_audit_rows(&store_dd.audit_ledger_path())?;
+    for row in &dd_audit_rows {
+        assert_eq!(row["drift_1e8"].as_i64(), Some(0));
+    }
+    let halt_rows: Vec<&serde_json::Value> = dd_audit_rows
+        .iter()
+        .filter(|r| r["event_type"].as_str() == Some("HARD_DRAWDOWN_HALT"))
+        .collect();
+    assert_eq!(
+        halt_rows.len(),
+        1,
+        "HARD_DRAWDOWN_HALT must fire exactly once across H+1 and H+2"
+    );
+    assert_eq!(halt_rows[0]["hour_ts_ms"].as_i64(), Some(hour2_close));
+
+    let sell_rows_h1: Vec<&serde_json::Value> = dd_audit_rows
+        .iter()
+        .filter(|r| {
+            r["engine"].as_str() == Some("B2_01")
+                && r["event_type"].as_str() == Some("ORDER_FILL")
+                && r["side"].as_str() == Some("Sell")
+                && r["hour_ts_ms"].as_i64() == Some(hour2_close)
+        })
+        .collect();
+    assert_eq!(sell_rows_h1.len(), n);
+    assert_eq!(exec_dd.total_calls(), 0);
 
     Ok(())
 }

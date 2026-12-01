@@ -1,6 +1,6 @@
 # VORTEX-M2B-SPOT — Runbook Operacional (`--paper`, Tokio VPS)
 
-**Versión del motor:** `1.1.1` (`vortex-m2b-spot`, `schema_version = 2`)  
+**Versión del motor:** `1.1.2` (`vortex-m2b-spot`, `schema_version = 2`)  
 **Modo cubierto:** Validación `--paper` de 30 días (cero llamadas privadas de órdenes a Bybit)  
 **Universo por defecto (`6` pares):** `BTCUSDT,ETHUSDT,SOLUSDT,LINKUSDT,AVAXUSDT,XAUTUSDT`  
 **Directorio objetivo en Tokio:** `/home/ubuntu/vortex-m2b-spot`  
@@ -20,7 +20,7 @@
 
 Verificar antes de instalar:
 
-1. **Toolchain Rust (`>= 1.71`)**:
+1. **Toolchain Rust (`>= 1.74`)**:
    ```bash
    rustc --version
    cargo --version
@@ -66,7 +66,7 @@ Verificar antes de instalar:
    M2B_UNIVERSE_SYMBOLS=BTCUSDT,ETHUSDT,SOLUSDT,LINKUSDT,AVAXUSDT,XAUTUSDT
    ```
    - **`M2B_UNIVERSE_SYMBOLS` (opcional, Fail-Closed):**
-     - Si se omite o queda vacía, `v1.1.1` utiliza exactamente `BTCUSDT,ETHUSDT,SOLUSDT,LINKUSDT,AVAXUSDT,XAUTUSDT` (`6` pares).
+     - Si se omite o queda vacía, `v1.1.2` utiliza exactamente `BTCUSDT,ETHUSDT,SOLUSDT,LINKUSDT,AVAXUSDT,XAUTUSDT` (`6` pares).
      - Si se define, debe listar entre `1` y `20` pares Spot `*USDT` únicos, ASCII alfanuméricos de longitud `6..=20` (se recortan espacios y se normalizan a mayúsculas). Cualquier duplicado, entrada vacía o par no-`USDT` aborta el arranque fail-closed.
    - Para recibir alertas en Telegram durante los 30 días de `--paper`, completar `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID`.
    - Mantener `BYBIT_API_KEY=`, `BYBIT_API_SECRET=`, `BYBIT_SPOT_LIVE_EXECUTION=false` y `BYBIT_SPOT_ACK_LIVE=` vacíos/desactivados durante toda la fase `--paper`.
@@ -104,29 +104,30 @@ git pull --ff-only origin main
 grep -E '^M2B_UNIVERSE_SYMBOLS=' /home/ubuntu/vortex-m2b-spot/.env || echo "M2B_UNIVERSE_SYMBOLS=BTCUSDT,ETHUSDT,SOLUSDT,LINKUSDT,AVAXUSDT,XAUTUSDT" >> /home/ubuntu/vortex-m2b-spot/.env
 ```
 
-## 4.2 Actualización en Caliente `v1.1.0 -> v1.1.1` (`schema_version = 2` Intacto)
+## 4.2 Actualización en Caliente `v1.1.0 / v1.1.1 -> v1.1.2` (`schema_version = 2` Intacto)
 
-`vortex-m2b-spot` `v1.1.1` **conserva intacto** `STATE_SCHEMA_VERSION = 2` (`src/domain/types.rs:10`) y el esquema JSON completo de `state/primary_state.json`, `state/m2b_shadow_4h_state.json` y `logs/m2b_audit_ledger.jsonl`. La única corrección funcional reside en la eliminación de la rendija `< 2.0%` en `should_rebalance` y `plan_rebalance_orders` (`src/domain/strategy.rs:306-310,404-441`).
+`vortex-m2b-spot` `v1.1.2` **conserva intacto** `STATE_SCHEMA_VERSION = 2` (`src/domain/types.rs:10`) y el esquema JSON completo de `state/primary_state.json`, `state/m2b_shadow_4h_state.json` y `logs/m2b_audit_ledger.jsonl`, manteniendo `0` cambios en las ecuaciones congeladas de `src/domain/indicators.rs` y `src/domain/strategy.rs`. Los endurecimientos pre-live de `v1.1.2` incluyen reconciliación asimétrica de polvo sub-`min_order_amt` (`RECONCILIATION_DUST_NOTICE` sin falso `HALT_LOCK`), contabilidad exacta por moneda de comisión (`Buy` en USDT / `Sell` en base + rechazo Fail-Closed de 3.ª moneda), paridad de ticker vivo entre `B2-01` y `A0_4H`, guarda Fail-Closed de modo persistido (`paper <-> live-spot`), deduplicación de `HARD_DRAWDOWN_HALT` y trazabilidad de binario (`Binary Version`, `Binary SHA256` en `std` puro y `Strategy Params`).
 
-> **ACTUALIZACIÓN EN CALIENTE SIN REINICIO NI MIGRACIÓN:** Para hosts Tokio que ya corren `v1.1.0` (`schema_version = 2`), **NO** archivar, borrar ni reiniciar `state/primary_state.json`, `state/m2b_shadow_4h_state.json`, `logs/m2b_audit_ledger.jsonl` ni `.env`. El binario `v1.1.1` carga directamente el estado `v1.1.0` existente preservando `Drift == 0`.
+> **ACTUALIZACIÓN EN CALIENTE SIN REINICIO NI MIGRACIÓN:** Para hosts Tokio que ya corren `v1.1.0` o `v1.1.1` (`schema_version = 2`), **NO** archivar, borrar ni reiniciar `state/primary_state.json`, `state/m2b_shadow_4h_state.json`, `logs/m2b_audit_ledger.jsonl` ni `.env`. El binario `v1.1.2` carga directamente el estado existente preservando `Drift == 0` y el mismo conjunto de claves JSON.
 
 ```bash
 # 1. Ejecutar fuera de la ventana horaria (:00:15..:01:00 UTC) y confirmar ausencia de run.lock
 ls -la /home/ubuntu/vortex-m2b-spot/state/run.lock 2>/dev/null || echo "OK: no run.lock"
 
-# 2. Descargar v1.1.1 e instalar el binario atómicamente en caliente (preservando state/ y .env)
+# 2. Descargar v1.1.2 e instalar el binario atómicamente en caliente (preservando state/, .env, vspot custom y servicio --live-spot si existiera)
 cd /home/ubuntu/VORTEX-M2B-SPOT
 git pull --ff-only origin main && bash deploy/install_tokio.sh
 
-# 3. Verificar versión del binario instalado, salud, estado schema_version=2 y timer
+# 3. Verificar versión del binario instalado, SHA-256 propio, parámetros compilados, salud, estado schema_version=2 y timer
 /home/ubuntu/vortex-m2b-spot/bin/vortex-m2b-spot --version
-# Esperado: vortex-m2b-spot 1.1.1
+# Esperado: vortex-m2b-spot 1.1.2
+sha256sum /home/ubuntu/vortex-m2b-spot/bin/vortex-m2b-spot
 vspot health
 vspot status
 vspot timer
 ```
 
-Tras la actualización, cualquier posición abierta tradable (`>= min_order_amt` y `>= min_order_qty`) previamente atrapada en `(0%, 2.0%)` con `target_w < 0.015` (`LIQUIDATE_TARGET_THRESH`) se liquidará automáticamente al `100%` en el siguiente cierre horario UTC con `Drift == 0`, mientras los residuos de polvo sub-mínimo continuarán omitiéndose silenciosamente sin churning (`0` órdenes).
+Confirmar que `Binary SHA256` reportado por `vspot health` y `vspot status` coincide bit a bit con `sha256sum /home/ubuntu/vortex-m2b-spot/bin/vortex-m2b-spot`, y que `Strategy Params` muestra `B2_01(N_eff=84, LB=72/168/504) | A0_4H(N_eff=21, LB=18/42/126) | DB=8.0% | EXIT=1.5% | W_MAX=40.0% | L_MAX=100.0%`.
 
 ---
 
@@ -139,13 +140,13 @@ cd /home/ubuntu/VORTEX-M2B-SPOT
 bash deploy/install_tokio.sh
 ```
 
-Qué realiza exactamente `deploy/install_tokio.sh` (`deploy/install_tokio.sh:1-51`):
-1. Crea `/home/ubuntu/vortex-m2b-spot/{bin,state,logs}` (`línea 13`).
-2. Si `/home/ubuntu/vortex-m2b-spot/.env` no existe, copia `.env.example` con `install -m 0600`; si ya existe, lo preserva (`líneas 15-20`). Advierte si detecta `"schema_version": 1` en `state/primary_state.json` (`líneas 22-25`).
-3. Compila el binario en perfil `release` con mínima prioridad CPU/IO (`nice -n 19 ionice -c 3 cargo build --release`, `línea 29`).
-4. Instala el binario atómicamente (`vortex-m2b-spot.tmp.$$` -> `mv -f`) en `/home/ubuntu/vortex-m2b-spot/bin/vortex-m2b-spot` (`líneas 38-40`).
-5. Instala el helper de solo lectura `deploy/vspot` en `/usr/local/bin/vspot` con permisos `0755` (`línea 43`).
-6. Instala `deploy/vortex-m2b-spot.service` y `deploy/vortex-m2b-spot.timer` en `/etc/systemd/system/` con permisos `0644`, ejecuta `systemctl daemon-reload` y habilita `systemctl enable --now vortex-m2b-spot.timer` (`líneas 45-49`).
+Qué realiza exactamente `deploy/install_tokio.sh` (`deploy/install_tokio.sh:1-110`):
+1. Valida argumentos opcionales (`--force-vspot`, `--force-service`, `--help`), rechazando cualquier flag desconocido fail-closed.
+2. Crea `/home/ubuntu/vortex-m2b-spot/{bin,state,logs}` y preserva `/home/ubuntu/vortex-m2b-spot/.env` si ya existe (si no existe, copia `.env.example` con `install -m 0600`). Advierte si detecta `"schema_version": 1` en `state/primary_state.json` o `state/m2b_shadow_4h_state.json`.
+3. Compila el binario en perfil `release` con mínima prioridad CPU/IO (`nice -n 19 ionice -c 3 cargo build --release`).
+4. Instala el binario atómicamente (`vortex-m2b-spot.tmp.$$` -> `mv -f`) en `/home/ubuntu/vortex-m2b-spot/bin/vortex-m2b-spot`.
+5. Instala `deploy/vspot` en `/usr/local/bin/vspot` solo si no existe todavía (preservando extensiones personalizadas en Tokio salvo que se pase `--force-vspot`).
+6. Instala `deploy/vortex-m2b-spot.service` preservando cualquier unidad ya promovida a `--live-spot` (salvo `--force-service`), instala `deploy/vortex-m2b-spot.timer`, ejecuta `systemctl daemon-reload` y habilita `systemctl enable --now vortex-m2b-spot.timer`.
 
 ---
 
@@ -171,7 +172,7 @@ Qué realiza exactamente `deploy/install_tokio.sh` (`deploy/install_tokio.sh:1-5
    vspot timer
    vspot status
    ```
-   - `vspot health` debe imprimir `=== VORTEX-M2B-SPOT HEALTH OK ===`, `Clock Skew (ms) : <N> (limit 2000)`, `State Dir : state (rw)`, `Logs Dir : logs (rw)`, `Universe (6) : BTCUSDT,ETHUSDT,SOLUSDT,LINKUSDT,AVAXUSDT,XAUTUSDT` y las reglas Spot de los **6 pares** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `LINKUSDT`, `AVAXUSDT`, `XAUTUSDT`) con `status=Trading`.
+   - `vspot health` debe imprimir `=== VORTEX-M2B-SPOT HEALTH OK ===`, `Binary Version   : 1.1.2`, `Binary SHA256    : <64-hex>`, `Strategy Params  : B2_01(N_eff=84, LB=72/168/504) | A0_4H(N_eff=21, LB=18/42/126) | DB=8.0% | EXIT=1.5% | W_MAX=40.0% | L_MAX=100.0%`, `Clock Skew (ms) : <N> (limit 2000)`, `State Dir : state (rw)`, `Logs Dir : logs (rw)`, `Universe (6) : BTCUSDT,ETHUSDT,SOLUSDT,LINKUSDT,AVAXUSDT,XAUTUSDT` y las reglas Spot de los **6 pares** (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `LINKUSDT`, `AVAXUSDT`, `XAUTUSDT`) con `status=Trading`.
    - `vspot timer` debe mostrar `vortex-m2b-spot.timer` en estado `active (waiting)` con el próximo disparo al minuto `:00:15 UTC` (ventana efectiva `:00:15..:00:25 UTC`).
 
 4. **Ejecución manual inicial (opcional para validar primer ciclo `--paper` y `schema_version = 2`)**:
@@ -223,9 +224,9 @@ journalctl -u vortex-m2b-spot.service --since "24 hours ago" -p err --no-pager
 
 - **Efecto unificado en `--paper` y `--live-spot`:**
   - `DRAIN_MODE.lock` **no aborta** el ciclo horario en ningún modo.
-  - `allow_buys` pasa estrictamente a `false` (`src/application/cycle.rs:309`), y en `--live-spot` una guarda defensiva adicional (`guard_live_order_request`, `src/application/cycle.rs:379-384,938-949`) rechaza cualquier orden `Buy` antes de invocar `SpotExecutionPort::execute_spot_order`. El motor **no abre ni amplía posiciones** (`0` órdenes `Buy`).
+  - `allow_buys` pasa estrictamente a `false` (`src/application/cycle.rs:374`), y en `--live-spot` una guarda defensiva adicional (`guard_live_order_request`, `src/application/cycle.rs:444-449,1002-1014`) rechaza cualquier orden `Buy` antes de invocar `SpotExecutionPort::execute_spot_order`. El motor **no abre ni amplía posiciones** (`0` órdenes `Buy`).
   - Las órdenes de salida o reducción (`Sell`) planificadas por caída de señal (`TSMOM` negativo / `LIQUIDATE_TARGET_THRESH`) **sí se ejecutan normalmente** en ambos modos, preservando idempotencia `orderLinkId`, conciliación de wallet (incluyendo `XAUT`) y `Drift == 0`.
-  - La salida `CYCLE_EXECUTED` (`src/main.rs:78-89`) y las alertas Telegram (`src/application/cycle.rs:480-489`) reportan explícitamente `drain_mode=true/false`.
+  - La salida `CYCLE_EXECUTED` (`src/main.rs:78-89`) y las alertas Telegram (`src/application/cycle.rs:546-556`) reportan explícitamente `drain_mode=true/false`.
 
 **Activar `DRAIN_MODE.lock`:**
 ```bash
@@ -242,8 +243,8 @@ vspot status
 ### 8.2 `HALT_LOCK` (Parada dura por Drawdown TWR `> 25%`, discrepancia de conciliación o intervención manual)
 
 - **Cuándo se activa automáticamente:**
-  1. Drawdown TWR estrictamente superior al `25%` (`dd_1e10 > 2_500_000_000`, `src/domain/accounting.rs:8,609`), escribiendo `state/HALT_LOCK` y evento `HARD_DRAWDOWN_HALT` (`src/application/cycle.rs:516-559`).
-  2. Discrepancia de saldo base `> base_precision` en conciliación `--live-spot` (`src/application/cycle.rs:254-288`), escribiendo `state/HALT_LOCK` y evento `RECONCILIATION_MISMATCH`.
+  1. Drawdown TWR estrictamente superior al `25%` (`dd_1e10 > 2_500_000_000`, `src/domain/accounting.rs:8`), escribiendo `state/HALT_LOCK` y un único evento deduplicado `HARD_DRAWDOWN_HALT` (`src/application/cycle.rs:584-627`).
+  2. Discrepancia de saldo base en conciliación `--live-spot` (`src/application/reconcile.rs:36-135`, `src/application/cycle.rs:226-260`): **faltante** (`wallet < ledger`, `|diff| > base_precision`) siempre activa `HALT_LOCK` sin importar su monto; **excedente** (`wallet > ledger`, `diff > base_precision`) activa `HALT_LOCK` únicamente si su nocional conservador `ceil >= min_order_amt` (los excedentes de polvo sub-`min_order_amt` se registran como evento no bloqueante `RECONCILIATION_DUST_NOTICE` sin `HALT_LOCK`).
 - **Efecto en `--paper`:** `allow_buys = false`, `ledger.is_halted() = true`; no hay nuevas compras.
 - **Efecto en `--live-spot`:** Rechazo inmediato fail-closed (`AppError::HaltLockActive`, `src/application/cycle.rs:91-93`).
 

@@ -421,6 +421,11 @@ impl SpotPortfolioLedger {
         let net_qty = gross_base_qty_1e8
             .checked_sub(fee_base_reported_1e8)?
             .floor_to_step(base_precision)?;
+        if net_qty.0 <= 0 {
+            return Err(DomainError::InvalidParameter(
+                "net buy qty after fee and step rounding must be positive",
+            ));
+        }
         let fee_usdt_est = Money1e8(mul_div_round(
             quote_spent_1e8.0,
             fee_base_reported_1e8.0,
@@ -440,6 +445,67 @@ impl SpotPortfolioLedger {
         self.positions[idx].qty_1e8 = new_qty;
         self.positions[idx].cost_basis_usdt_1e8 = new_cost;
         self.cum_buy_fees_base_1e8[idx] = new_cum_fee_base;
+        self.cum_buy_fees_usdt_est_1e8 = new_cum_fee_usdt_est;
+
+        self.assert_book_zero_drift()
+    }
+
+    pub fn apply_buy_fill_quote_fee(
+        &mut self,
+        id: SymbolId,
+        quote_spent_1e8: Money1e8,
+        gross_base_qty_1e8: Qty1e8,
+        fee_usdt_1e8: Money1e8,
+        base_precision: Qty1e8,
+    ) -> Result<(), DomainError> {
+        let idx = id.index();
+        if idx >= self.num_assets {
+            return Err(DomainError::InvalidParameter("symbol_id out of bounds"));
+        }
+        if quote_spent_1e8.0 < 0 {
+            return Err(DomainError::NegativeValueNotAllowed("quote_spent_1e8"));
+        }
+        if quote_spent_1e8.0 == 0 {
+            return Err(DomainError::InvalidParameter(
+                "quote_spent_1e8 must be positive",
+            ));
+        }
+        if gross_base_qty_1e8.0 < 0 {
+            return Err(DomainError::NegativeValueNotAllowed("gross_base_qty_1e8"));
+        }
+        if gross_base_qty_1e8.0 == 0 {
+            return Err(DomainError::InvalidParameter(
+                "gross_base_qty_1e8 must be positive",
+            ));
+        }
+        if fee_usdt_1e8.0 < 0 {
+            return Err(DomainError::NegativeValueNotAllowed("fee_usdt_1e8"));
+        }
+        let total_outlay = quote_spent_1e8.checked_add(fee_usdt_1e8)?;
+        if self.cash_1e8 < total_outlay {
+            return Err(DomainError::InsufficientCash {
+                required: total_outlay.0,
+                available: self.cash_1e8.0,
+            });
+        }
+
+        let net_qty = gross_base_qty_1e8.floor_to_step(base_precision)?;
+        if net_qty.0 <= 0 {
+            return Err(DomainError::InvalidParameter(
+                "net buy qty after step rounding must be positive",
+            ));
+        }
+
+        let new_cash = self.cash_1e8.checked_sub(total_outlay)?;
+        let new_qty = self.positions[idx].qty_1e8.checked_add(net_qty)?;
+        let new_cost = self.positions[idx]
+            .cost_basis_usdt_1e8
+            .checked_add(total_outlay)?;
+        let new_cum_fee_usdt_est = self.cum_buy_fees_usdt_est_1e8.checked_add(fee_usdt_1e8)?;
+
+        self.cash_1e8 = new_cash;
+        self.positions[idx].qty_1e8 = new_qty;
+        self.positions[idx].cost_basis_usdt_1e8 = new_cost;
         self.cum_buy_fees_usdt_est_1e8 = new_cum_fee_usdt_est;
 
         self.assert_book_zero_drift()
@@ -511,6 +577,67 @@ impl SpotPortfolioLedger {
         self.cash_1e8 = new_cash;
         self.realized_pnl_gross_1e8 = new_realized_gross;
         self.cum_sell_fees_usdt_1e8 = new_cum_sell_fees;
+
+        self.assert_book_zero_drift()
+    }
+
+    pub fn apply_sell_fill_base_fee(
+        &mut self,
+        id: SymbolId,
+        symbol_label: &str,
+        sell_qty_1e8: Qty1e8,
+        gross_quote_1e8: Money1e8,
+        fee_base_1e8: Qty1e8,
+    ) -> Result<(), DomainError> {
+        let idx = id.index();
+        if idx >= self.num_assets {
+            return Err(DomainError::InvalidParameter("symbol_id out of bounds"));
+        }
+        if sell_qty_1e8.0 < 0 {
+            return Err(DomainError::NegativeValueNotAllowed("sell_qty_1e8"));
+        }
+        if sell_qty_1e8.0 == 0 {
+            return Err(DomainError::InvalidParameter(
+                "sell_qty_1e8 must be positive",
+            ));
+        }
+        if gross_quote_1e8.0 < 0 {
+            return Err(DomainError::NegativeValueNotAllowed("gross_quote_1e8"));
+        }
+        if fee_base_1e8.0 < 0 {
+            return Err(DomainError::NegativeValueNotAllowed("fee_base_1e8"));
+        }
+
+        let total_base_debited = sell_qty_1e8.checked_add(fee_base_1e8)?;
+        let pos = self.positions[idx];
+        if total_base_debited > pos.qty_1e8 {
+            return Err(DomainError::InsufficientPosition {
+                symbol: symbol_label.to_string(),
+                required: total_base_debited.0,
+                available: pos.qty_1e8.0,
+            });
+        }
+
+        let released_cost = if total_base_debited == pos.qty_1e8 {
+            pos.cost_basis_usdt_1e8
+        } else {
+            Money1e8(mul_div_round(
+                pos.cost_basis_usdt_1e8.0,
+                total_base_debited.0,
+                pos.qty_1e8.0,
+            )?)
+        };
+
+        let new_qty = pos.qty_1e8.checked_sub(total_base_debited)?;
+        let new_cost = pos.cost_basis_usdt_1e8.checked_sub(released_cost)?;
+        let new_cash = self.cash_1e8.checked_add(gross_quote_1e8)?;
+        let trade_pnl_gross = gross_quote_1e8.checked_sub(released_cost)?;
+        let new_realized_gross = self.realized_pnl_gross_1e8.checked_add(trade_pnl_gross)?;
+
+        self.positions[idx].qty_1e8 = new_qty;
+        self.positions[idx].cost_basis_usdt_1e8 = new_cost;
+        self.cash_1e8 = new_cash;
+        self.realized_pnl_gross_1e8 = new_realized_gross;
 
         self.assert_book_zero_drift()
     }

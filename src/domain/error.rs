@@ -165,7 +165,7 @@ impl fmt::Display for InfraError {
                 path,
             } => write!(
                 f,
-                "state schema version mismatch in {path}: expected v{expected}, found v{actual} (silent migration is forbidden; back up v{actual} state files before running v1.1.0)"
+                "state schema version mismatch in {path}: expected v{expected}, found v{actual} (silent migration is forbidden; back up v{actual} state files before running v1.1+)"
             ),
             Self::UniverseMismatch {
                 expected,

@@ -8,6 +8,9 @@ use vortex_m2b_spot::domain::accounting::SpotPortfolioLedger;
 use vortex_m2b_spot::domain::error::AppError;
 use vortex_m2b_spot::domain::ports::{ClockPort, MarketDataPort, StateStorePort};
 use vortex_m2b_spot::domain::types::{ExecutionMode, RATE_SCALE_1E10};
+use vortex_m2b_spot::infrastructure::binary_integrity::{
+    current_exe_sha256_hex, format_strategy_params_line,
+};
 use vortex_m2b_spot::infrastructure::bybit_spot_v5::{
     BybitSpotV5Client, PaperNoopExecutionPort, SystemClock,
 };
@@ -107,7 +110,13 @@ fn cmd_status() -> Result<(), String> {
         .has_halt_lock()
         .map_err(|e| format!("failed to check HALT_LOCK: {e}"))?;
 
+    let exe_sha256 =
+        current_exe_sha256_hex().map_err(|e| format!("failed to compute binary SHA256: {e}"))?;
+
     println!("=== VORTEX-M2B-SPOT STATUS ===");
+    println!("Binary Version   : {}", env!("CARGO_PKG_VERSION"));
+    println!("Binary SHA256    : {}", exe_sha256);
+    println!("Strategy Params  : {}", format_strategy_params_line());
     println!("State dir        : {}", store.state_dir().display());
     println!("Logs dir         : {}", store.logs_dir().display());
     println!(
@@ -248,11 +257,11 @@ fn check_dir_writable(dir: &std::path::Path) -> Result<(), String> {
         .create_new(true)
         .open(&probe_path)
         .map_err(|e| format!("directory {} not writable: {e}", dir.display()))?;
-    file.write_all(b"ok")
-        .map_err(|e| format!("write probe failed in {}: {e}", dir.display()))?;
+    let write_res = file.write_all(b"ok");
     drop(file);
-    fs::remove_file(&probe_path)
-        .map_err(|e| format!("cleanup probe failed in {}: {e}", dir.display()))?;
+    let remove_res = fs::remove_file(&probe_path);
+    write_res.map_err(|e| format!("write probe failed in {}: {e}", dir.display()))?;
+    remove_res.map_err(|e| format!("cleanup probe failed in {}: {e}", dir.display()))?;
     Ok(())
 }
 
@@ -267,7 +276,7 @@ fn cmd_health() -> Result<(), String> {
     let server_ms = client
         .fetch_server_time_ms()
         .map_err(|e| format!("Bybit V5 server time failed: {e}"))?;
-    let skew_ms = local_ms.saturating_sub(server_ms).abs();
+    let skew_ms = local_ms.saturating_sub(server_ms).saturating_abs();
     if skew_ms > cfg.max_clock_skew_ms {
         return Err(format!(
             "clock skew {}ms exceeds max_allowed {}ms",
@@ -286,7 +295,13 @@ fn cmd_health() -> Result<(), String> {
         ));
     }
 
+    let exe_sha256 =
+        current_exe_sha256_hex().map_err(|e| format!("failed to compute binary SHA256: {e}"))?;
+
     println!("=== VORTEX-M2B-SPOT HEALTH OK ===");
+    println!("Binary Version   : {}", env!("CARGO_PKG_VERSION"));
+    println!("Binary SHA256    : {}", exe_sha256);
+    println!("Strategy Params  : {}", format_strategy_params_line());
     println!("Bybit Base URL   : {}", cfg.bybit_base_url);
     println!("Server Time (ms) : {}", server_ms);
     println!(

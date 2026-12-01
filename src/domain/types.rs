@@ -342,7 +342,7 @@ impl Price1e8 {
             ));
         }
         let scaled = (v * (SCALE_1E8 as f64)).round();
-        if !scaled.is_finite() || scaled <= 0.0 || scaled > (i128::MAX as f64) {
+        if !scaled.is_finite() || scaled <= 0.0 || scaled >= (i128::MAX as f64) {
             return Err(DomainError::ArithmeticOverflow);
         }
         Ok(Self(scaled as i128))
@@ -472,6 +472,10 @@ pub fn parse_decimal_1e8(s: &str) -> Result<i128, DomainError> {
     digits.push_str(int_part);
     digits.push_str(frac_part);
 
+    if digits.bytes().all(|b| b == b'0') {
+        return Ok(0);
+    }
+
     let frac_len_i32 =
         i32::try_from(frac_part.len()).map_err(|_| DomainError::ArithmeticOverflow)?;
     let total_pow10 = 8i32
@@ -493,8 +497,11 @@ pub fn parse_decimal_1e8(s: &str) -> Result<i128, DomainError> {
             acc = acc.checked_mul(10).ok_or(DomainError::ArithmeticOverflow)?;
         }
     } else {
-        for _ in 0..(-total_pow10) {
+        for _ in 0..total_pow10.unsigned_abs() {
             acc /= 10;
+            if acc == 0 {
+                break;
+            }
         }
     }
 

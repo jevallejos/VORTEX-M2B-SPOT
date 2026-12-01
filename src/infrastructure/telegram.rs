@@ -37,6 +37,8 @@ struct SendMessageBody<'a> {
     text: &'a str,
 }
 
+const TELEGRAM_ERR_MAX_CHARS: usize = 240;
+
 impl TelegramNotifier {
     pub fn new(bot_token: impl Into<String>, chat_id: impl Into<String>) -> Self {
         let agent = ureq::AgentBuilder::new()
@@ -49,6 +51,24 @@ impl TelegramNotifier {
             chat_id: chat_id.into().trim().to_string(),
             base_url: "https://api.telegram.org".to_string(),
         }
+    }
+
+    fn redact_and_sanitize(&self, raw: &str) -> String {
+        let redacted = if self.bot_token.is_empty() {
+            raw.to_string()
+        } else {
+            raw.replace(&self.bot_token, "[REDACTED]")
+        };
+
+        let mut out = String::new();
+        for ch in redacted.chars().take(TELEGRAM_ERR_MAX_CHARS) {
+            if ch.is_control() {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+        out.trim().to_string()
     }
 }
 
@@ -83,12 +103,43 @@ impl NotifierPort for TelegramNotifier {
                 }
             }
             Err(ureq::Error::Status(code, resp)) => {
-                let msg = resp.into_string().unwrap_or_default();
+                let raw = resp.into_string().unwrap_or_default();
+                let msg = self.redact_and_sanitize(&raw);
                 Err(InfraError::Notifier(format!("telegram HTTP {code}: {msg}")))
             }
-            Err(ureq::Error::Transport(t)) => Err(InfraError::Notifier(format!(
-                "telegram transport error: {t}"
-            ))),
+            Err(ureq::Error::Transport(t)) => {
+                let msg = self.redact_and_sanitize(&t.to_string());
+                Err(InfraError::Notifier(format!(
+                    "telegram transport error: {msg}"
+                )))
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_and_sanitize_hides_bot_token_strips_controls_and_caps_length() {
+        let token = format!("{}:{}", "123456789", "AAH_super_secret_bot_token_XYZ");
+        let notifier = TelegramNotifier::new(&token, "987654321");
+
+        let transport_msg =
+            format!("https://api.telegram.org/bot{token}/sendMessage: Dns Failed\r\nsecond\tline");
+        let sanitized = notifier.redact_and_sanitize(&transport_msg);
+        assert!(sanitized.contains("[REDACTED]"));
+        assert!(!sanitized.contains(&token));
+        assert!(!sanitized.contains("AAH_super_secret"));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\t'));
+
+        let long_with_boundary_token = format!("{}bot{token}/sendMessage", "a".repeat(230));
+        let capped = notifier.redact_and_sanitize(&long_with_boundary_token);
+        assert!(capped.chars().count() <= TELEGRAM_ERR_MAX_CHARS);
+        assert!(!capped.contains("123456789"));
+        assert!(!capped.contains(&token));
     }
 }

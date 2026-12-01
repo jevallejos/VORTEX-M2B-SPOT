@@ -125,11 +125,20 @@ impl StateStorePort for FsStateStore {
     }
 
     fn has_drain_lock(&self) -> Result<bool, InfraError> {
-        Ok(self.state_dir.join(DRAIN_LOCK_FILE).exists())
+        let path = self.state_dir.join(DRAIN_LOCK_FILE);
+        path.try_exists().map_err(|e| {
+            InfraError::Io(format!(
+                "failed to check drain lock {}: {e}",
+                path.display()
+            ))
+        })
     }
 
     fn has_halt_lock(&self) -> Result<bool, InfraError> {
-        Ok(self.state_dir.join(HALT_LOCK_FILE).exists())
+        let path = self.state_dir.join(HALT_LOCK_FILE);
+        path.try_exists().map_err(|e| {
+            InfraError::Io(format!("failed to check halt lock {}: {e}", path.display()))
+        })
     }
 
     fn write_halt_lock(&self, reason: &str) -> Result<(), InfraError> {

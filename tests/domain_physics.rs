@@ -10,9 +10,10 @@ use vortex_m2b_spot::domain::strategy::{
     MIN_CLOSED_1H_CANDLES, SIGMA_TARGET, VOL_FLOOR_ANN, W_MAX,
 };
 use vortex_m2b_spot::domain::types::{
-    make_order_link_id, mul_div_floor_nonneg, mul_div_round, AssetSymbol, Candle, DomainEvent,
-    InstrumentRules, Money1e8, OrderSide, PortfolioSnapshot, PositionState, Price1e8, Qty1e8,
-    Rate1e10, SymbolId, Universe, FOUR_HOURS_MS, MAX_UNIVERSE_ASSETS, ONE_HOUR_MS, SCALE_1E8,
+    make_order_link_id, mul_div_floor_nonneg, mul_div_round, parse_decimal_1e8, AssetSymbol,
+    Candle, DomainEvent, InstrumentRules, Money1e8, OrderSide, PortfolioSnapshot, PositionState,
+    Price1e8, Qty1e8, Rate1e10, SymbolId, Universe, FOUR_HOURS_MS, MAX_UNIVERSE_ASSETS,
+    ONE_HOUR_MS, SCALE_1E8,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -708,7 +709,6 @@ fn hard_drawdown_halt_strictly_above_25_percent() -> TestResult {
     // Verify zero drift even when halted
     assert_eq!(ledger.drift_book_1e8()?, 0);
     assert_eq!(ledger.drift_mtm_1e8(&p_over_25)?, 0);
-    let _ = SCALE_1E8;
 
     Ok(())
 }
@@ -1242,6 +1242,317 @@ fn sub_minimum_dust_0_06_usdt_zero_churn_across_consecutive_cycles_zero_drift() 
         assert_eq!(ledger.drift_book_1e8()?, 0);
         assert_eq!(ledger.drift_mtm_1e8(&prices)?, 0);
     }
+
+    Ok(())
+}
+
+#[test]
+fn buy_with_usdt_quote_fee_exact_accounting_and_zero_drift() -> TestResult {
+    let n = 6usize;
+    let btc_id = SymbolId(0);
+    let mut ledger = SpotPortfolioLedger::new(Money1e8(1_000_000_000_000), n)?; // 10,000.00 USDT
+
+    // Buy 1,000.00 USDT gross quote, 0.010055 BTC gross base, 1.00 USDT fee paid in quote,
+    // base_precision = 0.0001 BTC -> floor(0.010055, 0.0001) = 0.0100 BTC (1_000_000).
+    // total_outlay = 1,001.00 USDT (100_100_000_000).
+    ledger.apply_buy_fill_quote_fee(
+        btc_id,
+        Money1e8(100_000_000_000), // 1,000.00 USDT
+        Qty1e8(1_005_500),         // 0.010055 BTC
+        Money1e8(100_000_000),     // 1.00 USDT quote fee
+        Qty1e8(10_000),            // 0.0001 BTC step
+    )?;
+
+    assert_eq!(ledger.cash_1e8(), Money1e8(899_900_000_000)); // 8,999.00 USDT
+    assert_eq!(ledger.position(btc_id)?.qty_1e8, Qty1e8(1_000_000)); // 0.0100 BTC
+    assert_eq!(
+        ledger.position(btc_id)?.cost_basis_usdt_1e8,
+        Money1e8(100_100_000_000) // 1,001.00 USDT
+    );
+    assert_eq!(ledger.cum_buy_fees_base_1e8()[0], Qty1e8::ZERO);
+    assert_eq!(ledger.cum_buy_fees_usdt_est_1e8(), Money1e8(100_000_000)); // 1.00 USDT
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+
+    for btc_price in [
+        Price1e8(9_500_000_000_000),  // $95,000
+        Price1e8(10_000_000_000_000), // $100,000
+        Price1e8(12_000_000_000_000), // $120,000
+    ] {
+        let mut prices = vec![Price1e8(10_000_000_000); n];
+        prices[btc_id.index()] = btc_price;
+        assert_eq!(ledger.drift_mtm_1e8(&prices)?, 0);
+    }
+
+    // Reject InsufficientCash when cash < quote_spent + fee_usdt (even if cash >= quote_spent)
+    // without mutating any ledger field.
+    let snap_before_err = ledger.snapshot();
+    let err_strict = ledger.apply_buy_fill_quote_fee(
+        btc_id,
+        Money1e8(899_850_000_000), // 8,998.50 USDT < 8,999.00 USDT available cash
+        Qty1e8(8_000_000),
+        Money1e8(100_000_000), // + 1.00 USDT fee -> 8,999.50 USDT required
+        Qty1e8(10_000),
+    );
+    assert_eq!(
+        err_strict,
+        Err(DomainError::InsufficientCash {
+            required: 899_950_000_000,
+            available: 899_900_000_000,
+        })
+    );
+    let err_eq_quote = ledger.apply_buy_fill_quote_fee(
+        btc_id,
+        Money1e8(899_900_000_000), // exact cash == quote_spent
+        Qty1e8(8_000_000),
+        Money1e8(100_000_000), // + 1.00 USDT fee -> 9,000.00 USDT required
+        Qty1e8(10_000),
+    );
+    assert_eq!(
+        err_eq_quote,
+        Err(DomainError::InsufficientCash {
+            required: 900_000_000_000,
+            available: 899_900_000_000,
+        })
+    );
+    assert_eq!(ledger.snapshot(), snap_before_err);
+
+    // Liquidate all 0.0100 BTC at $110,000 via standard apply_sell_fill:
+    // gross_quote = 1,100.00 USDT, fee_usdt = 1.10 USDT
+    ledger.apply_sell_fill(
+        btc_id,
+        "BTCUSDT",
+        Qty1e8(1_000_000),         // 0.0100 BTC
+        Money1e8(110_000_000_000), // 1,100.00 USDT
+        Money1e8(110_000_000),     // 1.10 USDT
+    )?;
+
+    assert_eq!(ledger.cash_1e8(), Money1e8(1_009_790_000_000)); // 10,097.90 USDT
+    assert_eq!(ledger.realized_pnl_gross_1e8(), Money1e8(9_900_000_000)); // 99.00 USDT
+    assert_eq!(ledger.cum_sell_fees_usdt_1e8(), Money1e8(110_000_000)); // 1.10 USDT
+    assert_eq!(ledger.realized_pnl_net_1e8(), Money1e8(9_790_000_000)); // 97.90 USDT
+    assert_eq!(ledger.position(btc_id)?.qty_1e8, Qty1e8::ZERO);
+    assert_eq!(ledger.position(btc_id)?.cost_basis_usdt_1e8, Money1e8::ZERO);
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+    let mut prices_sell = vec![Price1e8(10_000_000_000); n];
+    prices_sell[btc_id.index()] = Price1e8(11_000_000_000_000); // $110,000
+    assert_eq!(ledger.drift_mtm_1e8(&prices_sell)?, 0);
+
+    Ok(())
+}
+
+#[test]
+fn sell_with_base_fee_partial_and_full_liquidation_zero_drift() -> TestResult {
+    let n = 6usize;
+    let eth_id = SymbolId(1);
+    let mut ledger = SpotPortfolioLedger::new(Money1e8(1_000_000_000_000), n)?; // 10,000.00 USDT
+
+    // Open exact 1.0000 ETH position for 2,000.00 USDT (fee_base = 0)
+    ledger.apply_buy_fill(
+        eth_id,
+        Money1e8(200_000_000_000), // 2,000.00 USDT
+        Qty1e8(100_000_000),       // 1.0000 ETH
+        Qty1e8::ZERO,
+        Qty1e8(10_000), // 0.0001 ETH step
+    )?;
+    assert_eq!(ledger.cash_1e8(), Money1e8(800_000_000_000)); // 8,000.00 USDT
+    assert_eq!(ledger.position(eth_id)?.qty_1e8, Qty1e8(100_000_000));
+    assert_eq!(
+        ledger.position(eth_id)?.cost_basis_usdt_1e8,
+        Money1e8(200_000_000_000)
+    );
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+
+    // Partial sell with fee paid in base asset:
+    // sell_qty = 0.4000 ETH, fee_base = 0.0004 ETH -> total_base_debited = 0.4004 ETH (40_040_000)
+    // gross_quote = 1,000.00 USDT
+    // released_cost = round(200_000_000_000 * 40_040_000 / 100_000_000) = 80_080_000_000 (800.80 USDT)
+    ledger.apply_sell_fill_base_fee(
+        eth_id,
+        "ETHUSDT",
+        Qty1e8(40_000_000),        // 0.4000 ETH
+        Money1e8(100_000_000_000), // 1,000.00 USDT
+        Qty1e8(40_000),            // 0.0004 ETH base fee
+    )?;
+
+    assert_eq!(ledger.position(eth_id)?.qty_1e8, Qty1e8(59_960_000)); // 0.5996 ETH
+    assert_eq!(
+        ledger.position(eth_id)?.cost_basis_usdt_1e8,
+        Money1e8(119_920_000_000) // 1,199.20 USDT
+    );
+    assert_eq!(ledger.cash_1e8(), Money1e8(900_000_000_000)); // 9,000.00 USDT
+    assert_eq!(ledger.realized_pnl_gross_1e8(), Money1e8(19_920_000_000)); // 199.20 USDT
+    assert_eq!(ledger.cum_sell_fees_usdt_1e8(), Money1e8::ZERO);
+    assert_eq!(ledger.realized_pnl_net_1e8(), Money1e8(19_920_000_000));
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+
+    for eth_price in [
+        Price1e8(180_000_000_000), // $1,800.00
+        Price1e8(250_000_000_000), // $2,500.00
+        Price1e8(325_075_000_000), // $3,250.75
+    ] {
+        let mut prices = vec![Price1e8(10_000_000_000); n];
+        prices[eth_id.index()] = eth_price;
+        assert_eq!(ledger.drift_mtm_1e8(&prices)?, 0);
+    }
+
+    // Reject InsufficientPosition when sell_qty + fee_base > pos.qty (even when sell_qty <= pos.qty)
+    // without mutating any ledger field.
+    let snap_before_err = ledger.snapshot();
+    let err_lt_qty = ledger.apply_sell_fill_base_fee(
+        eth_id,
+        "ETHUSDT",
+        Qty1e8(59_950_000), // < 59_960_000 available
+        Money1e8(149_875_000_000),
+        Qty1e8(20_000), // total debited 59_970_000 > 59_960_000
+    );
+    assert_eq!(
+        err_lt_qty,
+        Err(DomainError::InsufficientPosition {
+            symbol: "ETHUSDT".to_string(),
+            required: 59_970_000,
+            available: 59_960_000,
+        })
+    );
+    let err_eq_qty = ledger.apply_sell_fill_base_fee(
+        eth_id,
+        "ETHUSDT",
+        Qty1e8(59_960_000), // == 59_960_000 available
+        Money1e8(149_900_000_000),
+        Qty1e8(1), // total debited 59_960_001 > 59_960_000
+    );
+    assert_eq!(
+        err_eq_qty,
+        Err(DomainError::InsufficientPosition {
+            symbol: "ETHUSDT".to_string(),
+            required: 59_960_001,
+            available: 59_960_000,
+        })
+    );
+    assert_eq!(ledger.snapshot(), snap_before_err);
+
+    // Full liquidation with fee paid in base asset:
+    // sell_qty = 0.5990 ETH, fee_base = 0.0006 ETH -> total_base_debited = 0.5996 ETH == remaining_qty
+    // gross_quote = 1,497.50 USDT, released_cost = 1,199.20 USDT
+    ledger.apply_sell_fill_base_fee(
+        eth_id,
+        "ETHUSDT",
+        Qty1e8(59_900_000),        // 0.5990 ETH
+        Money1e8(149_750_000_000), // 1,497.50 USDT
+        Qty1e8(60_000),            // 0.0006 ETH base fee
+    )?;
+
+    assert_eq!(ledger.position(eth_id)?.qty_1e8, Qty1e8::ZERO);
+    assert_eq!(ledger.position(eth_id)?.cost_basis_usdt_1e8, Money1e8::ZERO);
+    assert_eq!(ledger.cash_1e8(), Money1e8(1_049_750_000_000)); // 10,497.50 USDT
+    assert_eq!(ledger.realized_pnl_gross_1e8(), Money1e8(49_750_000_000)); // 497.50 USDT
+    assert_eq!(ledger.cum_sell_fees_usdt_1e8(), Money1e8::ZERO);
+    assert_eq!(ledger.realized_pnl_net_1e8(), Money1e8(49_750_000_000));
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+    let mut prices_liq = vec![Price1e8(10_000_000_000); n];
+    prices_liq[eth_id.index()] = Price1e8(250_000_000_000); // $2,500.00
+    assert_eq!(ledger.drift_mtm_1e8(&prices_liq)?, 0);
+
+    Ok(())
+}
+
+#[test]
+fn buy_fill_rejects_zero_net_qty_without_zombie_cost_basis() -> TestResult {
+    let n = 6usize;
+    let btc_id = SymbolId(0);
+    let initial_cash = Money1e8(100_000_000_000); // 1,000.00 USDT
+    let mut ledger = SpotPortfolioLedger::new(initial_cash, n)?;
+    let prices = vec![Price1e8(10_000_000_000); n];
+    let step = Qty1e8(100_000); // 0.001
+    let snap_initial = ledger.snapshot();
+
+    // 1) apply_buy_fill: gross - fee < base_precision (gross < step and gross >= step pushed below by fee)
+    let res_below_step = ledger.apply_buy_fill(
+        btc_id,
+        Money1e8(500_000_000), // 5.00 USDT
+        Qty1e8(50_000),        // 0.0005 gross
+        Qty1e8(1_000),         // 0.00001 fee -> net 0.00049 -> floor to 0.001 = 0
+        step,
+    );
+    assert!(matches!(
+        res_below_step,
+        Err(DomainError::InvalidParameter(_))
+    ));
+    assert_eq!(ledger.cash_1e8(), initial_cash);
+    assert_eq!(ledger.position(btc_id)?.qty_1e8, Qty1e8::ZERO);
+    assert_eq!(ledger.position(btc_id)?.cost_basis_usdt_1e8, Money1e8::ZERO);
+    assert_eq!(ledger.snapshot(), snap_initial);
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+    assert_eq!(ledger.drift_mtm_1e8(&prices)?, 0);
+
+    let res_fee_pushes_below_step = ledger.apply_buy_fill(
+        btc_id,
+        Money1e8(500_000_000),
+        Qty1e8(100_000), // == step
+        Qty1e8(1),       // gross - fee = 99_999 < step -> floor = 0
+        step,
+    );
+    assert!(matches!(
+        res_fee_pushes_below_step,
+        Err(DomainError::InvalidParameter(_))
+    ));
+    assert_eq!(ledger.cash_1e8(), initial_cash);
+    assert_eq!(ledger.position(btc_id)?.qty_1e8, Qty1e8::ZERO);
+    assert_eq!(ledger.position(btc_id)?.cost_basis_usdt_1e8, Money1e8::ZERO);
+    assert_eq!(ledger.snapshot(), snap_initial);
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+    assert_eq!(ledger.drift_mtm_1e8(&prices)?, 0);
+
+    // 2) apply_buy_fill: fee == gross -> net_qty == 0
+    let res_fee_eq_gross = ledger.apply_buy_fill(
+        btc_id,
+        Money1e8(500_000_000),
+        Qty1e8(200_000),
+        Qty1e8(200_000),
+        step,
+    );
+    assert!(matches!(
+        res_fee_eq_gross,
+        Err(DomainError::InvalidParameter(_))
+    ));
+    assert_eq!(ledger.cash_1e8(), initial_cash);
+    assert_eq!(ledger.position(btc_id)?.qty_1e8, Qty1e8::ZERO);
+    assert_eq!(ledger.position(btc_id)?.cost_basis_usdt_1e8, Money1e8::ZERO);
+    assert_eq!(ledger.snapshot(), snap_initial);
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+    assert_eq!(ledger.drift_mtm_1e8(&prices)?, 0);
+
+    // 3) apply_buy_fill_quote_fee: gross < base_precision -> net_qty == 0
+    let res_quote_fee_below_step = ledger.apply_buy_fill_quote_fee(
+        btc_id,
+        Money1e8(500_000_000),
+        Qty1e8(99_999), // < step (100_000) -> floor = 0
+        Money1e8(500_000),
+        step,
+    );
+    assert!(matches!(
+        res_quote_fee_below_step,
+        Err(DomainError::InvalidParameter(_))
+    ));
+    assert_eq!(ledger.cash_1e8(), initial_cash);
+    assert_eq!(ledger.position(btc_id)?.qty_1e8, Qty1e8::ZERO);
+    assert_eq!(ledger.position(btc_id)?.cost_basis_usdt_1e8, Money1e8::ZERO);
+    assert_eq!(ledger.snapshot(), snap_initial);
+    assert_eq!(ledger.drift_book_1e8()?, 0);
+    assert_eq!(ledger.drift_mtm_1e8(&prices)?, 0);
+
+    Ok(())
+}
+
+#[test]
+fn parse_decimal_1e8_and_price_from_f64_adversarial_boundaries() -> TestResult {
+    assert_eq!(parse_decimal_1e8("0e2000000000")?, 0);
+    assert_eq!(parse_decimal_1e8("1e-2000000000")?, 0);
+    assert_eq!(parse_decimal_1e8("0.000000001e-2147483647")?, 0);
+    assert_eq!(parse_decimal_1e8("-0e2147483647")?, 0);
+    assert_eq!(
+        Price1e8::from_f64_checked((i128::MAX as f64) / 1e8),
+        Err(DomainError::ArithmeticOverflow)
+    );
 
     Ok(())
 }
